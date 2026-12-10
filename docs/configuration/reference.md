@@ -285,7 +285,7 @@ Instance directories live under `<storage_root>/instances/<instance_id>`.
 - `DBT_NOVA_SQL_MAX_CONCURRENT` – max concurrent SQL executions across `execute_sql` and `run_recipe` (`0` = unlimited, default: `10`)
 - `DBT_NOVA_SQL_MAX_QUEUE` – max queued SQL executions while all slots are busy (default: `20`)
 - `DBT_NOVA_SQL_QUEUE_TIMEOUT_MS` – max wait time for a SQL execution slot (`0` disables timeout, default: `30000`)
-- `DBT_NOVA_SCOPE_MAX_RESIDENT` – max manifest scopes kept resident in memory (`0` = unlimited, default: `1`; multi-scope plans enforce a minimum of `2`)
+- `DBT_NOVA_SCOPE_MAX_RESIDENT` – max manifest scopes kept resident in memory (`0` = unlimited, default: `1`; multi-scope plans enforce a minimum of pinned defaults + 1)
 - `DBT_NOVA_SCOPE_IDLE_TTL_SECS` – idle seconds before a resident scope can be evicted (`0` disables idle eviction, default: `900`)
 
 ## Lineage

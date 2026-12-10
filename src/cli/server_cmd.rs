@@ -500,7 +500,21 @@ async fn default_scope_readiness(state: &HostedProbeState) -> (bool, serde_json:
     let default_id = &state.surface.default_manifest_id;
     let views = state.scopes.views().await;
     let view = views.iter().find(|view| &view.manifest_id == default_id);
-    let snapshot = match state.scopes.existing_handle(default_id).await {
+    let handle = match state.scopes.existing_handle(default_id).await {
+        Some(handle) => Some(handle),
+        None => match view.map(|view| view.status) {
+            // Pinned scopes cannot thrash. A failed or configured readiness
+            // scope may retry after the failure backoff; probes never load a
+            // non-pinned working scope.
+            Some("failed") | Some("configured") | None => state
+                .scopes
+                .preload_for_surface(&state.surface, None)
+                .await
+                .ok(),
+            _ => None,
+        },
+    };
+    let snapshot = match handle {
         Some(handle) => Some(build_manifest_health_payload(&handle).await),
         None => None,
     };

@@ -91,15 +91,20 @@ the surface `tool_profile`, which lets an operator expose a discovery-only
 Scopes are loaded lazily. The first request for a scope waits for its manifest
 to load; later requests reuse it. The residency pool is bounded by
 `DBT_NOVA_SCOPE_MAX_RESIDENT` (default `1`) and evicts the least recently used
-scope when full. A deployment with more than one scope is raised to a minimum
-of `2` resident slots so the default scope and at least one working scope can
-stay warm; raise the value for larger working sets. `DBT_NOVA_SCOPE_IDLE_TTL_SECS`
-evicts idle scopes even when the pool is not full.
+scope when full. The plan default scope and every surface default scope are
+pinned: they are never evicted by capacity or idle time. A multi-scope plan is
+raised to at least one working slot beyond the pinned set, so the readiness
+scope and the agent's working scope stay warm. Raise the value for larger
+working sets. `DBT_NOVA_SCOPE_IDLE_TTL_SECS` evicts idle non-pinned scopes even
+when the pool is not full.
 
 Eviction cancels the scope's background refresh loop and drops the pool
 entry. A request that already holds an `Arc` to its searcher keeps it alive
 until that request completes; the next request reloads the scope. The
-`loading` status reports a scope whose load is in flight.
+`loading` status reports a scope whose load is in flight. `/readyz`, `/metrics`,
+and `health` read the current state without loading a working scope. They may
+retry the pinned readiness scope when it is `failed` or `configured`, subject to
+the 30-second failure backoff, so a transient startup failure can recover.
 
 `list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
 `invalid` scopes, plus the residency pool stats.

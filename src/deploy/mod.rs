@@ -212,8 +212,12 @@ impl DeployPlan {
 
         let (surfaces, default_surface) = build_surfaces(&file, &scopes, &default_scope)?;
 
+        let mut pinned = BTreeSet::from([default_scope.clone()]);
+        for surface in &surfaces {
+            pinned.insert(surface.default_manifest_id.clone());
+        }
         let scope_max_resident = if scopes.len() > 1 {
-            base.scope_max_resident.max(2)
+            base.scope_max_resident.max(pinned.len() + 1)
         } else {
             base.scope_max_resident
         };

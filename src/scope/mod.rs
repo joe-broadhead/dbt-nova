@@ -4,7 +4,7 @@
 //! resident at a time. A request resolves to exactly one scope, loads it on
 //! demand, and never sees another scope's metadata.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ pub struct ScopeManager {
     idle_ttl_secs: u64,
     deploy_file: Option<String>,
     default_manifest_id: String,
+    pinned: BTreeSet<String>,
+    failure_backoff: Duration,
 }
 
 enum Backend {
@@ -88,13 +90,24 @@ impl ScopeManager {
             idle_ttl_secs: 0,
             deploy_file: None,
             default_manifest_id: LEGACY_MANIFEST_ID.to_string(),
+            pinned: BTreeSet::from([LEGACY_MANIFEST_ID.to_string()]),
+            failure_backoff: FAILURE_BACKOFF,
         }
     }
 
     /// Build a lazy multi-resident manager from a deployment plan.
     #[must_use]
     pub fn from_plan(plan: DeployPlan) -> Self {
+        Self::from_plan_with_backoff(plan, FAILURE_BACKOFF)
+    }
+
+    /// Build a manager with an explicit failure backoff (tests).
+    pub(crate) fn from_plan_with_backoff(plan: DeployPlan, failure_backoff: Duration) -> Self {
         let idle_ttl_secs = plan.scope_idle_ttl_secs;
+        let mut pinned = BTreeSet::from([plan.default_scope.clone()]);
+        for surface in &plan.surfaces {
+            pinned.insert(surface.default_manifest_id.clone());
+        }
         Self {
             backend: Backend::Registry(Box::new(RegistryState {
                 scopes: plan.scopes,
@@ -108,6 +121,8 @@ impl ScopeManager {
             idle_ttl_secs,
             deploy_file: Some(plan.deploy_file.display().to_string()),
             default_manifest_id: plan.default_scope,
+            pinned,
+            failure_backoff,
         }
     }
 
@@ -289,7 +304,7 @@ impl ScopeManager {
     async fn cached_failure(&self, state: &RegistryState, manifest_id: &str) -> Option<String> {
         let failed = state.failed.read().await;
         let failure = failed.get(manifest_id)?;
-        if failure.attempted_at.elapsed() < FAILURE_BACKOFF {
+        if failure.attempted_at.elapsed() < self.failure_backoff {
             return Some(failure.message.clone());
         }
         drop(failed);
@@ -496,7 +511,7 @@ impl ScopeManager {
                 .iter()
                 .filter(|(manifest_id, entry)| {
                     manifest_id.as_str() != keep
-                        && manifest_id.as_str() != self.default_manifest_id
+                        && !self.pinned.contains(manifest_id.as_str())
                         && now.duration_since(entry.last_used) >= self.idle_ttl
                 })
                 .map(|(manifest_id, _)| manifest_id.clone())
@@ -524,7 +539,7 @@ impl ScopeManager {
         let mut candidates = resident
             .iter()
             .filter(|(manifest_id, _)| {
-                manifest_id.as_str() != keep && manifest_id.as_str() != self.default_manifest_id
+                manifest_id.as_str() != keep && !self.pinned.contains(manifest_id.as_str())
             })
             .map(|(manifest_id, entry)| (manifest_id.clone(), entry.last_used))
             .collect::<Vec<_>>();
@@ -769,7 +784,7 @@ mod tests {
         scope.config.search.enable_reranker = false;
     }
 
-    fn three_scope_manager(temp: &tempfile::TempDir) -> (Arc<ScopeManager>, SurfacePolicy) {
+    fn three_scope_plan(temp: &tempfile::TempDir) -> DeployPlan {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/minimal.json");
         let manifest = manifest.to_string_lossy().to_string();
@@ -779,10 +794,11 @@ mod tests {
         configure_scope(&mut prod, temp, "prod");
         let mut staging = scope_plan("staging", &manifest, "staging");
         configure_scope(&mut staging, temp, "staging");
-        let manager = Arc::new(ScopeManager::from_plan(plan_with(
-            vec![dev, prod, staging],
-            1,
-        )));
+        plan_with(vec![dev, prod, staging], 1)
+    }
+
+    fn three_scope_manager(temp: &tempfile::TempDir) -> (Arc<ScopeManager>, SurfacePolicy) {
+        let manager = Arc::new(ScopeManager::from_plan(three_scope_plan(temp)));
         let surface = SurfacePolicy {
             name: "local".to_string(),
             scopes: crate::deploy::SurfaceScopes::All,
@@ -934,6 +950,102 @@ mod tests {
                 "a concurrent waiter must not stop the resident refresh loop"
             );
             assert_eq!(manager.stats().await.loading_count, 0);
+        });
+    }
+
+    #[test]
+    fn pins_the_plan_default_and_every_surface_default() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut plan = three_scope_plan(&temp);
+        plan.surfaces = vec![SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "prod".to_string(),
+            tool_profile: None,
+        }];
+        let manager = Arc::new(ScopeManager::from_plan(plan));
+        let surface = SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "prod".to_string(),
+            tool_profile: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            for id in ["dev", "prod", "staging"] {
+                manager
+                    .acquire_for_surface(&surface, Some(id))
+                    .await
+                    .expect("scope loads");
+            }
+            let resident = resident_ids(&manager.views().await);
+            assert!(resident.contains(&"dev".to_string()), "plan default pinned");
+            assert!(
+                resident.contains(&"prod".to_string()),
+                "surface default pinned"
+            );
+        });
+    }
+
+    #[test]
+    fn preload_retries_a_failed_scope_after_backoff() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let missing = temp.path().join("missing-manifest.json");
+        let mut broken = scope_plan("broken", &missing.to_string_lossy(), "broken");
+        configure_scope(&mut broken, &temp, "broken");
+        let mut plan = plan_with(vec![broken], 1);
+        plan.surfaces = vec![SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "broken".to_string(),
+            tool_profile: None,
+        }];
+        let manager = Arc::new(ScopeManager::from_plan_with_backoff(plan, Duration::ZERO));
+        let surface = SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "broken".to_string(),
+            tool_profile: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let first = manager
+                .preload_for_surface(&surface, None)
+                .await
+                .expect("first preload");
+            assert!(first.wait_ready().await.is_err(), "missing manifest fails");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                manager
+                    .views()
+                    .await
+                    .iter()
+                    .find(|view| view.manifest_id == "broken")
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/minimal.json");
+            std::fs::copy(fixture, &missing).expect("materialize manifest");
+
+            let second = manager
+                .preload_for_surface(&surface, None)
+                .await
+                .expect("retry preload");
+            second.wait_ready().await.expect("retry succeeds");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                manager
+                    .views()
+                    .await
+                    .iter()
+                    .find(|view| view.manifest_id == "broken")
+                    .unwrap()
+                    .status,
+                "resident"
+            );
         });
     }
 
