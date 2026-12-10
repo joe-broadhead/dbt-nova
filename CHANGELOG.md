@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Hardened `execute_sql` and `run_recipe` with a typed read-only statement
+  policy that rejects `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`, locking reads,
+  `SELECT INTO`, and provider-specific external-access or system functions
+  (DuckDB file scans, Databricks `READ_FILES`, BigQuery `EXTERNAL_QUERY`,
+  Snowflake `SYSTEM$*`) before any provider is called.
 - Hardened the dependency supply chain by updating OpenSSL, Rand, Tar, Rkyv,
   JSON Web Token handling, Tantivy/LRU, the Google Cloud Storage SDK, and the
   documentation toolchain, and removed advisory exemptions made obsolete by
