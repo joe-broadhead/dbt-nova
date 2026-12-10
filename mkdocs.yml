@@ -152,6 +152,7 @@ nav:
   - Development:
     - Architecture: development/architecture.md
     - Architecture Decisions: development/adrs.md
+    - Read-only SQL Policy: development/read-only-sql-policy.md
     - Hosted Identity Threat Model: development/hosted-identity-threat-model.md
     - Hosted Identity Contract: development/hosted-identity-contract.md
     - Module Size Ratchet: development/module-size-ratchet.md
