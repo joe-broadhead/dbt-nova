@@ -1597,7 +1597,7 @@ impl DbtNovaServer {
     /// Execute SQL against the configured warehouse provider.
     #[tool(
         name = "execute_sql",
-        description = "Run SQL against the configured warehouse provider. Supports provider diagnostics with preflight_only=true and optional catalog/schema/relation checks."
+        description = "Run read-only SQL against the configured warehouse provider. Rejects DML/DDL, EXPLAIN ANALYZE, locking reads, and provider system or external-access functions. Supports provider diagnostics with preflight_only=true and optional catalog/schema/relation checks."
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn execute_sql(&self, params: Parameters<ExecuteSqlParams>) -> ToolCallResponse {
