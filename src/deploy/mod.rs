@@ -212,13 +212,18 @@ impl DeployPlan {
 
         let (surfaces, default_surface) = build_surfaces(&file, &scopes, &default_scope)?;
 
+        let scope_max_resident = if scopes.len() > 1 {
+            base.scope_max_resident.max(2)
+        } else {
+            base.scope_max_resident
+        };
         let mut plan = Self {
             deploy_file: path.to_path_buf(),
             default_scope,
             default_surface,
             scopes,
             surfaces,
-            scope_max_resident: base.scope_max_resident,
+            scope_max_resident,
             scope_idle_ttl_secs: base.scope_idle_ttl_secs,
         };
 

@@ -303,40 +303,65 @@ impl ScopeManager {
         manifest_id: &str,
         handle: ManifestSearchHandle,
     ) -> std::result::Result<ManifestSearchHandle, DbtNovaError> {
+        let load_lock = self.load_lock(state, manifest_id).await;
+        let _guard = load_lock.lock().await;
+
+        let is_current = state
+            .loading
+            .lock()
+            .await
+            .get(manifest_id)
+            .is_some_and(|current| current.same_handle(&handle));
+
         match handle.wait_ready().await {
             Ok(_) => {
-                state.loading.lock().await.remove(manifest_id);
-                state.failed.write().await.remove(manifest_id);
-                let previous = state.resident.write().await.insert(
-                    manifest_id.to_string(),
-                    Resident {
-                        handle: handle.clone(),
-                        last_used: Instant::now(),
-                    },
-                );
-                if let Some(previous) = previous
-                    && !previous.handle.same_handle(&handle)
-                {
-                    previous.handle.shutdown();
+                if is_current {
+                    let previous = state.resident.write().await.insert(
+                        manifest_id.to_string(),
+                        Resident {
+                            handle: handle.clone(),
+                            last_used: Instant::now(),
+                        },
+                    );
+                    state.loading.lock().await.remove(manifest_id);
+                    state.failed.write().await.remove(manifest_id);
+                    if let Some(previous) = previous
+                        && !previous.handle.same_handle(&handle)
+                    {
+                        previous.handle.shutdown();
+                    }
+                    self.evict_over_capacity(state, manifest_id).await;
+                } else {
+                    // A newer load owns this scope. Keep the searcher usable
+                    // for the waiting request but stop the extra refresh loop.
+                    handle.shutdown();
                 }
-                self.evict_over_capacity(state, manifest_id).await;
                 Ok(handle)
             }
             Err(error) => {
-                state.loading.lock().await.remove(manifest_id);
+                if is_current {
+                    state.loading.lock().await.remove(manifest_id);
+                    handle.shutdown();
+                    let raw_source = state
+                        .scopes
+                        .get(manifest_id)
+                        .map_or("", |scope| scope.source_raw.as_str());
+                    let message = sanitize_scope_error(&error.to_string(), raw_source);
+                    state.failed.write().await.insert(
+                        manifest_id.to_string(),
+                        Failure {
+                            message: message.clone(),
+                            attempted_at: Instant::now(),
+                        },
+                    );
+                    return Err(manifest_load_failed(manifest_id, &message));
+                }
                 handle.shutdown();
                 let raw_source = state
                     .scopes
                     .get(manifest_id)
                     .map_or("", |scope| scope.source_raw.as_str());
                 let message = sanitize_scope_error(&error.to_string(), raw_source);
-                state.failed.write().await.insert(
-                    manifest_id.to_string(),
-                    Failure {
-                        message: message.clone(),
-                        attempted_at: Instant::now(),
-                    },
-                );
                 Err(manifest_load_failed(manifest_id, &message))
             }
         }

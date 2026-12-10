@@ -91,8 +91,10 @@ the surface `tool_profile`, which lets an operator expose a discovery-only
 Scopes are loaded lazily. The first request for a scope waits for its manifest
 to load; later requests reuse it. The residency pool is bounded by
 `DBT_NOVA_SCOPE_MAX_RESIDENT` (default `1`) and evicts the least recently used
-scope when full. `DBT_NOVA_SCOPE_IDLE_TTL_SECS` evicts idle scopes even when the
-pool is not full.
+scope when full. A deployment with more than one scope is raised to a minimum
+of `2` resident slots so the default scope and at least one working scope can
+stay warm; raise the value for larger working sets. `DBT_NOVA_SCOPE_IDLE_TTL_SECS`
+evicts idle scopes even when the pool is not full.
 
 Eviction cancels the scope's background refresh loop and drops the pool
 entry. A request that already holds an `Arc` to its searcher keeps it alive

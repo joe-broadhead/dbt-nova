@@ -499,23 +499,31 @@ async fn http_liveness() -> (StatusCode, Json<serde_json::Value>) {
 async fn http_readiness(
     State(state): State<HostedProbeState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let snapshot = match state.scopes.preload_for_surface(&state.surface, None).await {
-        Ok(handle) => build_manifest_health_payload(&handle).await,
-        Err(error) => crate::server::health::ManifestHealthPayload {
-            ready_for_traffic: false,
-            payload: serde_json::json!({
-                "status": "failed",
-                "error": error.to_string(),
-                "ready_for_traffic": false,
-            }),
-        },
+    let default_id = &state.surface.default_manifest_id;
+    let views = state.scopes.views().await;
+    let view = views.iter().find(|view| &view.manifest_id == default_id);
+    let snapshot = match state.scopes.existing_handle(default_id).await {
+        Some(handle) => Some(build_manifest_health_payload(&handle).await),
+        None => None,
     };
-    let status = if snapshot.ready_for_traffic {
+    let ready = snapshot.as_ref().map_or_else(
+        || view.is_some_and(|view| view.status == "resident"),
+        |snapshot| snapshot.ready_for_traffic,
+    );
+    let payload = match snapshot {
+        Some(snapshot) => snapshot.payload,
+        None => serde_json::json!({
+            "status": view.map_or("unavailable", |view| view.status),
+            "manifest_id": default_id,
+            "ready_for_traffic": false,
+        }),
+    };
+    let status = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(snapshot.payload))
+    (status, Json(payload))
 }
 
 async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
@@ -527,14 +535,12 @@ async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
         )
             .into_response();
     }
-    let ready = match state.scopes.preload_for_surface(&state.surface, None).await {
-        Ok(handle) => {
-            build_manifest_health_payload(&handle)
-                .await
-                .ready_for_traffic
-        }
-        Err(_) => false,
-    };
+    let default_id = &state.surface.default_manifest_id;
+    let views = state.scopes.views().await;
+    let ready = views
+        .iter()
+        .find(|view| &view.manifest_id == default_id)
+        .is_some_and(|view| view.status == "resident");
     let body = state.metrics.prometheus_text(ready);
     (
         StatusCode::OK,
@@ -592,7 +598,7 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use reqwest::Client;
@@ -856,6 +862,57 @@ mod tests {
         });
 
         assert_eq!(config.http_path, "/mcp");
+    }
+
+    #[tokio::test]
+    async fn http_probes_do_not_start_scope_loads() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let manifest_path = fixture_manifest_path_string();
+        let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-prod\n      dir: {}\n",
+                temp_dir.path().join("dev-storage").display(),
+                temp_dir.path().join("prod-storage").display()
+            ),
+        )
+        .expect("write deploy file");
+
+        let mut base = DbtNovaConfig {
+            manifest_path: String::new(),
+            deploy_file: deploy_path.display().to_string(),
+            ..DbtNovaConfig::default()
+        };
+        base.search.enable_vector_search = false;
+        base.search.enable_sparse_search = false;
+        base.search.enable_reranker = false;
+        let plan = crate::deploy::DeployPlan::load(&deploy_path, &base, None).expect("plan");
+        let surface = Arc::new(plan.surface(None).cloned().expect("default surface"));
+        let scopes = Arc::new(crate::scope::ScopeManager::from_plan(plan));
+        let handle = scopes
+            .preload_for_surface(&surface, None)
+            .await
+            .expect("preload");
+        handle.wait_ready().await.expect("ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(scopes.stats().await.resident_count, 1);
+
+        let metrics = Arc::new(crate::utils::ToolMetricsStore::default());
+        for _ in 0..5 {
+            let state = axum::extract::State(super::HostedProbeState {
+                scopes: Arc::clone(&scopes),
+                surface: Arc::clone(&surface),
+                metrics: Arc::clone(&metrics),
+                metrics_enabled: true,
+            });
+            let (status, body) = super::http_readiness(state.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "body: {body:?}");
+            let _ = super::http_metrics(state).await;
+        }
+        let stats = scopes.stats().await;
+        assert_eq!(stats.loading_count, 0);
+        assert_eq!(stats.resident_count, 1);
     }
 
     #[test]
