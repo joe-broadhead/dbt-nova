@@ -25,6 +25,20 @@ with a configuration error.
 Storage path checks prevent traversal, and checksums validate entity store integrity.
 See [Configuration](../configuration/reference.md) for full limits.
 
+## Read-only SQL Statement Policy
+
+`execute_sql` and `run_recipe` share one statement policy that runs before any
+provider is called. It accepts a single `SELECT` or `EXPLAIN` statement and
+rejects DML/DDL, multi-statement requests, `SELECT INTO`, `EXPLAIN ANALYZE` /
+`EXPLAIN ESTIMATE`, locking reads (`FOR UPDATE` / `FOR SHARE`), DuckDB file
+scans, Databricks `READ_FILES`, BigQuery `EXTERNAL_QUERY`, and Snowflake
+`SYSTEM$*` functions.
+
+The policy is a statement-shape guard, not an authorization layer. It cannot
+prove that the configured credential is read-only, and it does not inspect
+unknown user-defined functions. Use least-privilege read-only credentials and
+keep `execute_sql` denied on discovery-only surfaces.
+
 ## DuckDB SQL Sandbox
 
 DuckDB `execute_sql` runs read-only queries and, by default, disables
