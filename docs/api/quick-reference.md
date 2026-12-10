@@ -98,7 +98,7 @@ machine-checked stability tier, profile, and safety-gate matrix.
 
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
-| `execute_sql` | Run SQL against configured provider (`databricks`, `bigquery`, `snowflake`, `duckdb`) | `statement` (`sql` alias), `row_limit`, `byte_limit`, `max_poll_seconds`, `parameters` |
+| `execute_sql` | Run read-only SQL against configured provider (`databricks`, `bigquery`, `snowflake`, `duckdb`); rejects `EXPLAIN ANALYZE`, locking reads, and provider system/external-access functions | `statement` (`sql` alias), `row_limit`, `byte_limit`, `max_poll_seconds`, `parameters` |
 
 ## Operations
 

@@ -515,6 +515,26 @@ fn execute_sql_tool_path_blocks_dangerous_statements_before_provider_access() {
 }
 
 #[test]
+fn execute_sql_tool_path_blocks_explain_analyze_before_provider_access() {
+    let _env_lock = lock_env();
+    // No DuckDB path is configured: if the policy check did not run first, the
+    // provider would report a configuration error instead of the denial.
+    let _env_guard = configure_duckdb_env(None, None);
+    let searcher = create_duckdb_searcher();
+
+    let params = base_params("EXPLAIN ANALYZE SELECT * FROM analytics.orders");
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let err = runtime
+        .block_on(searcher.execute_sql(&params))
+        .expect_err("EXPLAIN ANALYZE should be rejected before provider access");
+
+    assert!(
+        err.to_string().contains("EXPLAIN ANALYZE"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 #[allow(deprecated)]
 fn run_recipe_executes_with_duckdb_provider_without_special_handling() {
     let _env_lock = lock_env();
