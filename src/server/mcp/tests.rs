@@ -1281,7 +1281,11 @@ async fn sql_concurrency_rejects_when_limit_is_saturated() {
         .await
         .expect("fixture manifest should load");
     let server = DbtNovaServer::new(handle);
-    let searcher = server.searcher.get().await.expect("searcher ready");
+    let searcher = server
+        .scopes
+        .acquire_for_surface(&server.surface, None)
+        .await
+        .expect("searcher ready");
 
     let first_permit = server
         .acquire_sql_permit(searcher.config(), Some(Duration::from_millis(5)))
@@ -1312,7 +1316,11 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
         .await
         .expect("fixture manifest should load");
     let server = DbtNovaServer::new(handle);
-    let searcher = server.searcher.get().await.expect("searcher ready");
+    let searcher = server
+        .scopes
+        .acquire_for_surface(&server.surface, None)
+        .await
+        .expect("searcher ready");
 
     let first_permit = server
         .acquire_search_permit(searcher.config(), Some(Duration::from_millis(5)))

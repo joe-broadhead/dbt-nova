@@ -34,6 +34,7 @@ use crate::cli::trace_cmd::{
     build_trace_replay_tool_response, build_trace_summarize_tool_response,
 };
 use crate::config::DbtNovaConfig;
+use crate::deploy::SurfacePolicy;
 use crate::error::DbtNovaError;
 use crate::manifest::search::{ManifestSearch, ManifestSearchHandle};
 use crate::params::{
@@ -51,6 +52,7 @@ use crate::params::{
     ValidateEvalSuiteParams, ValidateNovaMetaParams, WarmManifestParams,
 };
 use crate::responses::{SuccessResponse, attach_response_api_contract};
+use crate::scope::ScopeManager;
 use crate::server::correlation::current_request_id;
 use crate::server::health::build_manifest_health_payload;
 use crate::utils::{ToolMetricsStore, ToolRateLimiter};
@@ -61,7 +63,8 @@ type ToolCallResponse = std::result::Result<String, String>;
 /// Thin MCP server wrapper around the core `ManifestSearch`.
 #[derive(Clone)]
 pub struct DbtNovaServer {
-    searcher: ManifestSearchHandle,
+    scopes: Arc<ScopeManager>,
+    surface: Arc<SurfacePolicy>,
     tool_router: ToolRouter<Self>,
     metrics: Arc<ToolMetricsStore>,
     rate_limiter: Arc<OnceLock<Option<Arc<ToolRateLimiter>>>>,
@@ -95,6 +98,20 @@ impl DbtNovaServer {
         searcher: ManifestSearchHandle,
         exposed_tools: &BTreeSet<String>,
     ) -> Self {
+        Self::new_with_scopes(
+            Arc::new(ScopeManager::legacy(searcher)),
+            Arc::new(SurfacePolicy::legacy()),
+            exposed_tools,
+        )
+    }
+
+    /// Create a server for a surface backed by a shared scope manager.
+    #[must_use]
+    pub fn new_with_scopes(
+        scopes: Arc<ScopeManager>,
+        surface: Arc<SurfacePolicy>,
+        exposed_tools: &BTreeSet<String>,
+    ) -> Self {
         let mut tool_router = Self::tool_router();
         filter_tool_router(&mut tool_router, exposed_tools);
         if disable_tool_schemas() {
@@ -102,7 +119,8 @@ impl DbtNovaServer {
             strip_tool_schemas(&mut tool_router);
         }
         Self {
-            searcher,
+            scopes,
+            surface,
             tool_router,
             metrics: Arc::new(ToolMetricsStore::default()),
             rate_limiter: Arc::new(OnceLock::new()),
@@ -161,7 +179,7 @@ impl DbtNovaServer {
     }
 
     async fn acquire_sql_permit_for_tool(&self) -> Result<Option<ConcurrencyPermit>, DbtNovaError> {
-        let Ok(searcher) = self.searcher.get().await else {
+        let Ok(searcher) = self.scopes.acquire_for_surface(&self.surface, None).await else {
             return Ok(None);
         };
         let timeout = sql_queue_timeout(searcher.config());
@@ -214,7 +232,7 @@ impl DbtNovaServer {
     {
         let start = Instant::now();
         let mut success = false;
-        let searcher = match self.searcher.get().await {
+        let searcher = match self.scopes.acquire_for_surface(&self.surface, None).await {
             Ok(searcher) => searcher,
             Err(err) => {
                 let out = Self::error_response(&err);
@@ -416,17 +434,18 @@ impl DbtNovaServer {
         Fut: Future<Output = Result<(serde_json::Value, Option<PaginationParams>), DbtNovaError>>,
     {
         let search_started = Instant::now();
-        let search_timeout_ms = match self.searcher.get().await {
+        let search_timeout_ms = match self.scopes.acquire_for_surface(&self.surface, None).await {
             Ok(searcher) => searcher.config().search.search_timeout_ms as u64,
             Err(_) => 0,
         };
         let permit_timeout = remaining_timeout(search_started, search_timeout_ms);
-        let permit_result = if let Ok(searcher) = self.searcher.get().await {
-            self.acquire_search_permit(searcher.config(), permit_timeout)
-                .await
-        } else {
-            Ok(None)
-        };
+        let permit_result =
+            if let Ok(searcher) = self.scopes.acquire_for_surface(&self.surface, None).await {
+                self.acquire_search_permit(searcher.config(), permit_timeout)
+                    .await
+            } else {
+                Ok(None)
+            };
         let permit = match Self::permit_from_result(permit_result) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
@@ -1170,6 +1189,43 @@ impl DbtNovaServer {
         .await
     }
 
+    /// List configured manifest scopes visible to this surface.
+    #[tool(
+        name = "list_manifests",
+        description = "List manifest scopes visible to this surface with resident/configured/loading/failed/invalid status, storage instance, SQL provider, sanitized source kind, and residency pool stats. Does not require a scope selector."
+    )]
+    #[instrument(level = "info", skip(self))]
+    async fn list_manifests(&self) -> ToolCallResponse {
+        let start = Instant::now();
+        let mut scopes = self.scopes.views().await;
+        if !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All) {
+            let allowed = self
+                .surface
+                .allowed_manifest_ids(&self.scopes.manifest_ids());
+            scopes.retain(|view| allowed.iter().any(|id| id == &view.manifest_id));
+        }
+        let payload = serde_json::json!({
+            "surface": self.surface.name,
+            "deployment_contract": self.scopes.is_deploy_controlled(),
+            "default_manifest_id": self.surface.default_manifest_id,
+            "process_default_manifest_id": self.scopes.default_manifest_id(),
+            "scope_stats": self.scopes.stats().await,
+            "scopes": scopes,
+        });
+        let out = match serde_json::to_value(SuccessResponse::new(payload, 1)) {
+            Ok(response) => Ok(Self::serialize_unbudgeted_value(response)),
+            Err(err) => Err(Self::serialization_error_response(&err)),
+        };
+        let success = out.is_ok();
+        self.record_metrics(
+            "list_manifests",
+            None,
+            elapsed_ms_to_u64(start.elapsed()),
+            success,
+        );
+        out
+    }
+
     /// Health check for readiness and index status.
     #[tool(
         name = "health",
@@ -1177,8 +1233,22 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self))]
     async fn health(&self) -> ToolCallResponse {
-        let mut payload = build_manifest_health_payload(&self.searcher).await.payload;
-        let searcher = self.searcher.get().await.ok();
+        let (mut payload, searcher) =
+            match self.scopes.handle_for_surface(&self.surface, None).await {
+                Ok(handle) => {
+                    let payload = build_manifest_health_payload(&handle).await.payload;
+                    let searcher = handle.get().await.ok();
+                    (payload, searcher)
+                }
+                Err(error) => (
+                    serde_json::json!({
+                        "status": "failed",
+                        "error": error.to_string(),
+                        "ready_for_traffic": false,
+                    }),
+                    None,
+                ),
+            };
         if let Some(base) = payload.as_object_mut() {
             if let Some(searcher) = searcher.as_ref() {
                 let concurrency = self.search_concurrency.get_or_init(|| {
@@ -1222,6 +1292,21 @@ impl DbtNovaServer {
         Ok(Self::serialize_unbudgeted_value(response))
     }
 
+    fn reject_deploy_controlled_source_change(
+        &self,
+        params: &ReloadManifestParams,
+    ) -> std::result::Result<(), DbtNovaError> {
+        if self.scopes.is_deploy_controlled()
+            && (params.manifest_path.is_some() || params.manifest_uri.is_some())
+        {
+            return Err(DbtNovaError::InvalidParams(
+                "manifest source is controlled by the deployment file; change the active scope with DBT_NOVA_MANIFEST_ID instead"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reload the manifest and rebuild indexes.
     #[tool(
         name = "reload_manifest",
@@ -1234,28 +1319,33 @@ impl DbtNovaServer {
         let reload_params = params.0;
         let out = if let Err(err) = require_mcp_manifest_reload_enabled(&reload_params) {
             Self::error_response(&err)
+        } else if let Err(err) = self.reject_deploy_controlled_source_change(&reload_params) {
+            Self::error_response(&err)
         } else {
-            match self.searcher.reload(&reload_params).await {
-                Ok(payload) => match serde_json::to_value(SuccessResponse::new(payload, 1)) {
-                    Ok(response) => {
-                        if let Ok(searcher) = self.searcher.get().await {
-                            match Self::serialize_budgeted_value(response, searcher.config()) {
-                                Ok(out) => {
-                                    success = true;
-                                    out
+            match self.scopes.handle_for_surface(&self.surface, None).await {
+                Ok(handle) => match handle.reload(&reload_params).await {
+                    Ok(payload) => match serde_json::to_value(SuccessResponse::new(payload, 1)) {
+                        Ok(response) => {
+                            if let Ok(searcher) = handle.get().await {
+                                match Self::serialize_budgeted_value(response, searcher.config()) {
+                                    Ok(out) => {
+                                        success = true;
+                                        out
+                                    }
+                                    Err(err) => Self::serialization_error_response(&err),
                                 }
-                                Err(err) => Self::serialization_error_response(&err),
+                            } else {
+                                success = true;
+                                Self::serialize_unbudgeted_value(response)
                             }
-                        } else {
-                            success = true;
-                            Self::serialize_unbudgeted_value(response)
                         }
-                    }
-                    Err(err) => Self::serialize_unbudgeted_value(serde_json::json!({
-                        "success": false,
-                        "error": format!("Serialization error: {}", err),
-                        "error_code": "SERVER_ERROR"
-                    })),
+                        Err(err) => Self::serialize_unbudgeted_value(serde_json::json!({
+                            "success": false,
+                            "error": format!("Serialization error: {}", err),
+                            "error_code": "SERVER_ERROR"
+                        })),
+                    },
+                    Err(err) => Self::error_response(&err),
                 },
                 Err(err) => Self::error_response(&err),
             }

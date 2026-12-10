@@ -399,6 +399,7 @@ pub fn build_manifest_load_config(args: &ManifestLoadArgs) -> Result<DbtNovaConf
         args.cleanup_storage_on_start,
         args.read_only,
     )?;
+    let config = crate::deploy::resolve_deploy_config(config)?;
     finalize_manifest_config(config)
 }
 
@@ -419,6 +420,7 @@ pub fn build_manifest_reload_config(args: &ManifestReloadArgs) -> Result<DbtNova
     if let Some(refresh_secs) = args.refresh_secs {
         config.manifest_refresh_secs = refresh_secs;
     }
+    let config = crate::deploy::resolve_deploy_config(config)?;
     finalize_manifest_config(config)
 }
 

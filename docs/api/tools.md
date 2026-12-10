@@ -1,6 +1,6 @@
 # Tools Reference
 
-This reference lists the canonical 53-tool MCP catalog, grouped by category.
+This reference lists the canonical 54-tool MCP catalog, grouped by category.
 Runtime exposure is profile-filtered by `DBT_NOVA_TOOL_PROFILE`; the default
 `agent` profile is lean, while `DBT_NOVA_TOOL_PROFILE=all` exposes the full
 catalog for backwards-compatible local/operator use.
@@ -53,6 +53,7 @@ catalog and does not bypass safety gates.
 | [`replay_tool_trace`](#replay_tool_trace) | Stable | ops, all | - |
 | [`show_metadata`](#show_metadata) | Stable | agent, analyst, engineer, governance, ops, all | - |
 | [`health`](#health) | Stable | agent, analyst, engineer, governance, ops, all | - |
+| [`list_manifests`](#list_manifests) | Stable | agent, analyst, engineer, governance, ops, all | - |
 | [`reload_manifest`](#reload_manifest) | StableGated | ops, all | `DBT_NOVA_MCP_ENABLE_MANIFEST_RELOAD` for source, refresh, or storage changes |
 | [`warm_manifest`](#warm_manifest) | StableGated | ops, all | `DBT_NOVA_MCP_ENABLE_MANIFEST_WARM` |
 | [`show_config`](#show_config) | Stable | ops, all | - |
@@ -1325,6 +1326,23 @@ valid and allow the configured refresh interval to recover automatically.
 
 ```json
 {"name":"health","arguments":{}}
+```
+
+### `list_manifests`
+List the manifest scopes visible to the current surface.
+
+Returns `surface`, `deployment_contract`, `default_manifest_id`,
+`process_default_manifest_id`, `scope_stats` (`resident_count`,
+`max_resident`, `idle_ttl_secs`), and one entry per scope with
+`manifest_id`, `status` (`resident`/`configured`/`loading`/`failed`/`invalid`),
+`resident`, `storage_instance_id`, `sql_provider`, sanitized `source_kind` and
+`source_hint`, plus `last_error` when a load failed.
+
+A scope that is configured but not resident is loaded lazily on first use.
+Scopes outside the surface's grants are omitted. The tool takes no arguments.
+
+```json
+{"name":"list_manifests","arguments":{}}
 ```
 
 ### `reload_manifest`

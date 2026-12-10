@@ -312,7 +312,7 @@ Legacy fallback: if you manually extract artifacts locally, you can omit
 
 - No subcommand: starts MCP server (backward compatible)
 - Subcommand: executes command and exits
-- CLI surface: `25` CLI leaf commands, including `tool call` access to all `53` MCP tools
+- CLI surface: `25` CLI leaf commands, including `tool call` access to all `54` MCP tools
 
 Examples:
 

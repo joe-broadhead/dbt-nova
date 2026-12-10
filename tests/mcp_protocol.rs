@@ -374,6 +374,7 @@ fn success_tool_cases(workspace: &Path) -> Vec<(&'static str, Value)> {
         ("replay_tool_trace", json!({"path":trace_path})),
         ("show_metadata", json!({})),
         ("health", json!({})),
+        ("list_manifests", json!({})),
         ("show_config", json!({"defaults":false})),
         ("validate_config", json!({})),
         ("inspect_storage", json!({})),

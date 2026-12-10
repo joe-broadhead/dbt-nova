@@ -25,6 +25,7 @@ use crate::config::{DbtNovaConfig, HostedAuthMode, ServerTransport};
 use crate::error::{DbtNovaError, Result};
 use crate::manifest::bootstrap::prepare_runtime_config;
 use crate::manifest::search::ManifestSearchHandle;
+use crate::scope::ScopeManager;
 use crate::server::correlation::correlate_http_request;
 use crate::server::health::build_manifest_health_payload;
 use crate::server::identity::{HostedIdentityVerifier, verify_hosted_identity_request};
@@ -159,6 +160,21 @@ async fn start_with_config_and_shutdown(
     mut config: DbtNovaConfig,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let deploy_plan = crate::deploy::load_deploy_plan(&config)?;
+    if let Some(plan) = &deploy_plan {
+        config = plan
+            .scopes
+            .get(&plan.default_scope)
+            .ok_or_else(|| {
+                DbtNovaError::InvalidParams(format!(
+                    "active scope '{}' is not present in the deployment plan",
+                    plan.default_scope
+                ))
+            })?
+            .config
+            .clone();
+    }
+
     let _bootstrap_resolution = prepare_runtime_config(&mut config)?;
     info!("dbt-nova starting");
     if config.manifest_uri.trim().is_empty() {
@@ -181,21 +197,50 @@ async fn start_with_config_and_shutdown(
     } else {
         None
     };
-    let exposed_tools = config.resolved_mcp_tool_names();
-    let searcher = ManifestSearchHandle::spawn(config);
-    let ready_handle = searcher.clone();
-    tokio::spawn(async move {
-        match ready_handle.wait_ready().await {
-            Ok(loaded) => {
-                info!(entity_count = loaded.entity_count(), "manifest loaded");
-            }
-            Err(err) => {
-                error!(error = %err, "manifest load failed");
-            }
-        }
-    });
 
-    let server = DbtNovaServer::new_with_exposed_tools(searcher.clone(), &exposed_tools);
+    let (server, searcher) = match deploy_plan {
+        Some(plan) => {
+            let surface = plan.surface(None).cloned().ok_or_else(|| {
+                DbtNovaError::InvalidParams("deployment plan has no default surface".to_string())
+            })?;
+            let surface = Arc::new(surface);
+            let exposed_tools = surface_tool_names(&config, &surface);
+            let scopes = Arc::new(ScopeManager::from_plan(plan));
+            let searcher = scopes.handle_for_surface(&surface, None).await?;
+            match searcher.get().await {
+                Ok(loaded) => {
+                    info!(
+                        manifest_id = config.manifest_id,
+                        entity_count = loaded.entity_count(),
+                        "manifest loaded"
+                    );
+                }
+                Err(err) => {
+                    error!(error = %err, "manifest load failed");
+                }
+            }
+            let server = DbtNovaServer::new_with_scopes(scopes, surface, &exposed_tools);
+            (server, searcher)
+        }
+        None => {
+            let exposed_tools = config.resolved_mcp_tool_names();
+            let searcher = ManifestSearchHandle::spawn(config);
+            let ready_handle = searcher.clone();
+            tokio::spawn(async move {
+                match ready_handle.wait_ready().await {
+                    Ok(loaded) => {
+                        info!(entity_count = loaded.entity_count(), "manifest loaded");
+                    }
+                    Err(err) => {
+                        error!(error = %err, "manifest load failed");
+                    }
+                }
+            });
+            let server = DbtNovaServer::new_with_exposed_tools(searcher.clone(), &exposed_tools);
+            (server, searcher)
+        }
+    };
+
     match transport {
         ServerTransport::Stdio => serve_stdio(server, shutdown).await,
         ServerTransport::StreamableHttp => {
@@ -207,6 +252,20 @@ async fn start_with_config_and_shutdown(
             )
             .await
         }
+    }
+}
+
+fn surface_tool_names(
+    config: &DbtNovaConfig,
+    surface: &crate::deploy::SurfacePolicy,
+) -> std::collections::BTreeSet<String> {
+    match &surface.tool_profile {
+        Some(profile) => {
+            let mut scoped = config.clone();
+            scoped.tool_profile = profile.clone();
+            scoped.resolved_mcp_tool_names()
+        }
+        None => config.resolved_mcp_tool_names(),
     }
 }
 

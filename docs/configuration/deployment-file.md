@@ -1,0 +1,114 @@
+# Deployment Scopes
+
+Nova can run one manifest (legacy, environment-only) or several operator-defined
+manifest scopes from a single `nova.deploy.yaml` file. A scope is the unit of
+manifest identity, storage identity, SQL provider selection, and SQL limits.
+
+The deployment contract is opt-in. Set `DBT_NOVA_DEPLOY_FILE` to load it. When
+it is unset, Nova keeps the legacy single `default` scope and every environment
+variable behaves as before.
+
+## Minimal example
+
+```yaml
+schema: nova.deploy/v1
+default_scope: analytics_dev
+
+scopes:
+  - manifest_id: analytics_dev
+    manifest:
+      path: ./target/dev/manifest.json
+    storage:
+      instance_id: analytics-dev
+    sql:
+      provider: duckdb
+      max_row_limit: 500
+
+  - manifest_id: analytics_prod
+    manifest:
+      uri: s3://analytics-prod/manifest.json
+    storage:
+      instance_id: analytics-prod
+    sql:
+      provider: snowflake
+```
+
+Relative paths resolve against the directory that contains
+`nova.deploy.yaml`. Exactly one of `manifest.path` or `manifest.uri` is
+required.
+
+## Scope fields
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `manifest_id` | yes | Stable id, `[a-z0-9][a-z0-9_-]{0,63}`, unique |
+| `manifest.path` / `manifest.uri` | one | Manifest source |
+| `catalog.path` / `catalog.uri` | no | Optional `catalog.json` |
+| `storage.instance_id` | no | Explicit storage alias; required to share an instance between scopes |
+| `storage.dir` | no | Storage base directory for this scope |
+| `sql.provider` | no | `databricks`, `bigquery`, `snowflake`, or `duckdb` |
+| `sql.max_*` | no | Per-scope SQL caps (`max_row_limit`, `max_byte_limit`, `max_chunks`, `max_poll_seconds`, `max_concurrent`, `max_queue`) |
+| `sql.queue_timeout_ms` | no | Per-scope SQL queue timeout |
+| `recipes_dir` | no | Recipe analysis prefix |
+
+`defaults.sql` applies to every scope before its own `sql` overrides.
+
+## Surfaces
+
+Surfaces are named scope grants and tool profiles. They are the coarse
+authorization boundary for hosted deployments. Authentication stays
+process-level in v1; surfaces do not create per-surface auth profiles yet.
+
+```yaml
+default_surface: local
+
+surfaces:
+  - name: local
+    scopes: ["*"]
+    tool_profile: all
+  - name: hosted
+    scopes: [analytics_prod]
+    default_scope: analytics_prod
+    tool_profile: agent
+```
+
+`scopes: ["*"]` means every configured scope and must be the only entry in the
+list. A surface `default_scope` must be allowed by that surface.
+
+## Residency
+
+Scopes are loaded lazily. The first request for a scope waits for its manifest
+to load; later requests reuse it. The residency pool is bounded by
+`DBT_NOVA_SCOPE_MAX_RESIDENT` (default `1`) and evicts the least recently used
+scope when full. `DBT_NOVA_SCOPE_IDLE_TTL_SECS` evicts idle scopes even when the
+pool is not full.
+
+Eviction is safe for in-flight requests: a request holds an `Arc` to its
+searcher, so dropping the pool entry does not interrupt work. The next request
+reloads the scope.
+
+`list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
+`invalid` scopes, plus the residency pool stats.
+
+## Precedence and conflicts
+
+1. Process environment and CLI set the base configuration.
+2. `defaults` in the deployment file apply to every scope.
+3. The scope block overrides the base.
+4. `DBT_NOVA_MANIFEST_ID` selects the active scope; otherwise `default_scope`
+   applies.
+
+`DBT_NOVA_DEPLOY_FILE` cannot be combined with an explicit manifest path or URI
+(`DBT_MANIFEST_PATH`, `DBT_NOVA_MANIFEST_URI`, or their CLI flags). Declare the
+source in the deployment file instead.
+
+## Current limitations
+
+- Warehouse credentials stay process-level. A scope selects a provider name,
+  not a credential. Per-scope credentials are a later workstream.
+- Surfaces grant scopes and tool profiles, but per-surface auth profiles are
+  not implemented yet.
+- `reload_manifest` cannot repoint a deployment-controlled scope. Change
+  `DBT_NOVA_MANIFEST_ID` and restart to serve a different scope.
+- Cross-scope reads are denied. A query executes against the selected scope's
+  provider and limits only.
