@@ -334,9 +334,11 @@ fn duckdb_execute_rejects_parameter_types() {
 fn duckdb_execute_external_file_query_requires_bounded_external_access_opt_in() {
     let _env_lock = lock_env();
     let (temp_dir, db_path) = create_fixture_database();
-    let (external_dir, _csv_path) = create_external_csv(&temp_dir);
-    let params =
-        base_params("SELECT COUNT(*) AS row_count FROM read_csv_auto('external_orders.csv')");
+    let (external_dir, csv_path) = create_external_csv(&temp_dir);
+    let params = base_params(&format!(
+        "SELECT COUNT(*) AS row_count FROM read_csv_auto('{}')",
+        csv_path.display()
+    ));
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     {
@@ -378,6 +380,37 @@ fn duckdb_execute_external_file_query_requires_bounded_external_access_opt_in() 
     assert_eq!(payload["data"]["provider"], json!("duckdb"));
     assert_eq!(payload["data"]["external_access"], json!(true));
     assert_eq!(payload["data"]["rows"].as_array().map_or(0, Vec::len), 1);
+}
+
+#[test]
+fn duckdb_external_access_opt_in_rejects_paths_outside_allowed_directory() {
+    let _env_lock = lock_env();
+    let (temp_dir, db_path) = create_fixture_database();
+    let (external_dir, _csv_path) = create_external_csv(&temp_dir);
+    let outside_path = temp_dir.path().join("outside.csv");
+    std::fs::write(&outside_path, "id\n1\n").expect("write outside csv");
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+    let file_search_path = external_dir.to_string_lossy().to_string();
+    let _env_guard = configure_duckdb_env_with_external_access(
+        Some(&db_path),
+        Some(file_search_path.as_str()),
+        true,
+    );
+    let params = base_params(&format!(
+        "SELECT COUNT(*) AS row_count FROM read_csv_auto('{}')",
+        outside_path.display()
+    ));
+    let error = runtime
+        .block_on(DUCKDB_PROVIDER.execute(&params))
+        .expect_err("outside paths must be rejected by the allowed directory bound");
+    let message = error.to_string();
+    assert!(
+        message.contains("Permission")
+            || message.contains("not allowed")
+            || message.contains("disabled"),
+        "unexpected error for outside path: {message}"
+    );
 }
 
 #[test]
@@ -540,6 +573,72 @@ fn execute_sql_tool_path_blocks_explain_analyze_before_provider_access() {
     assert!(
         err.to_string().contains("EXPLAIN ANALYZE"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn sql_read_only_snapshot_reports_duckdb_enforced_posture() {
+    let _env_lock = lock_env();
+    let (_temp_dir, db_path) = create_fixture_database();
+    let _env_guard = configure_duckdb_env(Some(&db_path), None);
+    let config = DbtNovaConfig {
+        sql_provider: "duckdb".to_string(),
+        ..DbtNovaConfig::default()
+    };
+
+    let snapshot = dbt_nova::warehouse::sql_read_only_snapshot(&config).expect("snapshot");
+    assert_eq!(snapshot["provider"], json!("duckdb"));
+    assert_eq!(snapshot["read_only"]["posture"], json!("enforced"));
+    assert_eq!(snapshot["read_only"]["external_access"], json!("disabled"));
+    assert!(
+        snapshot["read_only"]["basis"]
+            .as_array()
+            .is_some_and(|basis| basis
+                .iter()
+                .any(|entry| entry == "connection_access_mode_read_only"))
+    );
+}
+
+#[test]
+fn sql_read_only_snapshot_reports_duckdb_bounded_external_access() {
+    let _env_lock = lock_env();
+    let (_temp_dir, db_path) = create_fixture_database();
+    let _env_guard = configure_duckdb_env_with_external_access(Some(&db_path), Some("/tmp"), true);
+    let config = DbtNovaConfig {
+        sql_provider: "duckdb".to_string(),
+        ..DbtNovaConfig::default()
+    };
+
+    let snapshot = dbt_nova::warehouse::sql_read_only_snapshot(&config).expect("snapshot");
+    assert_eq!(snapshot["read_only"]["posture"], json!("enforced"));
+    assert_eq!(snapshot["read_only"]["external_access"], json!("enabled"));
+    assert!(
+        snapshot["read_only"]["basis"]
+            .as_array()
+            .is_some_and(|basis| basis
+                .iter()
+                .any(|entry| entry == "external_access_enabled_bounded"))
+    );
+}
+
+#[test]
+fn sql_read_only_snapshot_does_not_claim_external_access_when_config_is_invalid() {
+    let _env_lock = lock_env();
+    let _env_guard = configure_duckdb_env_with_external_access(None, None, true);
+    let config = DbtNovaConfig {
+        sql_provider: "duckdb".to_string(),
+        ..DbtNovaConfig::default()
+    };
+
+    let snapshot = dbt_nova::warehouse::sql_read_only_snapshot(&config).expect("snapshot");
+    assert_eq!(snapshot["read_only"]["posture"], json!("enforced"));
+    assert_eq!(snapshot["read_only"]["external_access"], json!("disabled"));
+    assert!(
+        snapshot["read_only"]["basis"]
+            .as_array()
+            .is_some_and(|basis| basis
+                .iter()
+                .any(|entry| entry == "configuration_invalid_or_incomplete"))
     );
 }
 
