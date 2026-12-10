@@ -216,7 +216,7 @@ impl DeployPlan {
         for surface in &surfaces {
             pinned.insert(surface.default_manifest_id.clone());
         }
-        let scope_max_resident = if scopes.len() > 1 {
+        let scope_max_resident = if scopes.len() > 1 && base.scope_max_resident != 0 {
             base.scope_max_resident.max(pinned.len() + 1)
         } else {
             base.scope_max_resident
@@ -1069,6 +1069,29 @@ scopes:
         assert_eq!(resolved.manifest_id, "analytics_prod");
         assert_eq!(resolved.storage_instance_id, "analytics-prod");
         assert_eq!(resolved.sql_provider, "snowflake");
+    }
+
+    #[test]
+    fn preserves_unlimited_residency_for_multi_scope_plans() {
+        let (_dir, path) = write_deploy(
+            r#"
+schema: nova.deploy/v1
+default_scope: dev
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+  - manifest_id: prod
+    manifest:
+      path: ./b.json
+"#,
+        );
+        let base = DbtNovaConfig {
+            scope_max_resident: 0,
+            ..base_config()
+        };
+        let plan = DeployPlan::load(&path, &base, None).expect("plan");
+        assert_eq!(plan.scope_max_resident, 0);
     }
 
     #[test]

@@ -102,9 +102,11 @@ Eviction cancels the scope's background refresh loop and drops the pool
 entry. A request that already holds an `Arc` to its searcher keeps it alive
 until that request completes; the next request reloads the scope. The
 `loading` status reports a scope whose load is in flight. `/readyz`, `/metrics`,
-and `health` read the current state without loading a working scope. They may
-retry the pinned readiness scope when it is `failed` or `configured`, subject to
-the 30-second failure backoff, so a transient startup failure can recover.
+and `health` read the current state without loading a working scope. `/readyz`
+and `/metrics` may retry the pinned readiness scope when it is `failed` or
+`configured`, subject to the 30-second failure backoff, so a transient startup
+failure can recover. Other pinned surface defaults recover when their surface
+receives a tool call.
 
 `list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
 `invalid` scopes, plus the residency pool stats.
