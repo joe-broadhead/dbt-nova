@@ -1311,6 +1311,11 @@ Readiness and status (`loading`/`ready`/`refreshing`/`failed`) plus retriever in
 Includes `manifest_health` diagnostics for lineage metadata quality, including
 models with `ref(...)` calls but no manifest dependencies.
 
+When a SQL provider is configured, `health.sql.read_only` reports the provider,
+the statement policy version, an evidence list, and the external-access state.
+`posture=enforced` means Nova controls the execution surface (DuckDB);
+`posture=declared` means the warehouse credential is authoritative.
+
 Also includes `artifact_consumer` status when prebuilt artifact consumer mode is
 configured (`enabled`, `fetch_policy`, validation/materialization flags, and
 last evaluation/materialization timestamps).
