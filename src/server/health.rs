@@ -49,8 +49,11 @@ pub(crate) async fn build_manifest_health_payload(
         }),
     };
 
-    if let Some(active_searcher) = active_searcher {
+    if let Some(active_searcher) = active_searcher.as_ref() {
         merge_object_fields(&mut payload, &active_searcher.health_snapshot().await);
+        if let Some(sql) = crate::warehouse::sql_read_only_snapshot(active_searcher.config()) {
+            merge_object_fields(&mut payload, &serde_json::json!({ "sql": sql }));
+        }
     }
 
     merge_object_fields(&mut payload, &searcher.refresh_stats_snapshot().await);

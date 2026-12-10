@@ -535,6 +535,49 @@ fn execute_sql_tool_path_blocks_explain_analyze_before_provider_access() {
 }
 
 #[test]
+fn sql_read_only_snapshot_reports_duckdb_enforced_posture() {
+    let _env_lock = lock_env();
+    let _env_guard = configure_duckdb_env(None, None);
+    let config = DbtNovaConfig {
+        sql_provider: "duckdb".to_string(),
+        ..DbtNovaConfig::default()
+    };
+
+    let snapshot = dbt_nova::warehouse::sql_read_only_snapshot(&config).expect("snapshot");
+    assert_eq!(snapshot["provider"], json!("duckdb"));
+    assert_eq!(snapshot["read_only"]["posture"], json!("enforced"));
+    assert_eq!(snapshot["read_only"]["external_access"], json!("disabled"));
+    assert!(
+        snapshot["read_only"]["basis"]
+            .as_array()
+            .is_some_and(|basis| basis
+                .iter()
+                .any(|entry| entry == "connection_access_mode_read_only"))
+    );
+}
+
+#[test]
+fn sql_read_only_snapshot_reports_duckdb_bounded_external_access() {
+    let _env_lock = lock_env();
+    let _env_guard = configure_duckdb_env_with_external_access(None, Some("/tmp"), true);
+    let config = DbtNovaConfig {
+        sql_provider: "duckdb".to_string(),
+        ..DbtNovaConfig::default()
+    };
+
+    let snapshot = dbt_nova::warehouse::sql_read_only_snapshot(&config).expect("snapshot");
+    assert_eq!(snapshot["read_only"]["posture"], json!("enforced"));
+    assert_eq!(snapshot["read_only"]["external_access"], json!("enabled"));
+    assert!(
+        snapshot["read_only"]["basis"]
+            .as_array()
+            .is_some_and(|basis| basis
+                .iter()
+                .any(|entry| entry == "external_access_enabled_bounded"))
+    );
+}
+
+#[test]
 #[allow(deprecated)]
 fn run_recipe_executes_with_duckdb_provider_without_special_handling() {
     let _env_lock = lock_env();
