@@ -54,12 +54,16 @@ required.
 
 ## Surfaces
 
-Surfaces are named scope grants and tool profiles. They are the coarse
-authorization boundary for hosted deployments. Authentication stays
-process-level in v1; surfaces do not create per-surface auth profiles yet.
+Surfaces are named scope grants and tool profiles. They are **exposure
+boundaries, not authorization**: any caller that passes the process auth layer
+can choose a surface path, so a hosted operator must apply a separate proxy ACL
+to each `/mcp/<surface>` path. Authentication stays process-level in v1;
+surfaces do not create per-surface auth profiles yet. Set `default_surface` to
+the narrowest surface in a hosted deployment, or disable the bare `/mcp` alias at
+the proxy.
 
 ```yaml
-default_surface: local
+default_surface: hosted
 
 surfaces:
   - name: local
@@ -158,3 +162,21 @@ source in the deployment file instead.
 - Nova does not route a query to another scope's provider. Warehouse
   credentials are process-level in v1, so those credentials may still permit
   reads across tables; warehouse ACLs remain authoritative.
+
+## Boundary status and merge preconditions
+
+This schema is a strict subset of the RFC's proposed `nova.deploy/v1`; later
+versions add fields without renaming this subset. It extends ADR-001 from one
+manifest to one manifest **per operator-declared scope**. Before treating this
+as stable, the maintainer must accept the RFC's ADR impact and the G0 gate:
+
+- ADR-001: operator-configured scope workspace, not a semantic registry or
+  tenant control plane.
+- ADR-002: surfaces are exposure controls; per-path proxy ACLs are required.
+- ADR-004: deploy-file precedence and the `min(process, scope, request)` cap
+  rule.
+- ADR-006: "one manifest per scope"; identity-driven scope selection remains
+  out of bounds. ADR-007 is deferred.
+- S1 (multiple auth surfaces) and S2 (multi-resident memory) are not executed.
+  This slice ships with one auth profile and pinned residency; do not claim
+  those gates are met.

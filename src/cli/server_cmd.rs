@@ -229,14 +229,16 @@ async fn build_server_set(
         let default_surface = plan.default_surface.clone();
         let surfaces_decl = plan.surfaces.clone();
         let scopes = Arc::new(ScopeManager::from_plan(plan));
+        let runtime = crate::server::mcp::DbtNovaRuntime::new();
         let mut surfaces = Vec::with_capacity(surfaces_decl.len());
         for surface in surfaces_decl {
             let surface = Arc::new(surface);
             let exposed_tools = surface_tool_names(config, &surface);
-            let server = DbtNovaServer::new_with_scopes(
+            let server = DbtNovaServer::new_with_scopes_shared(
                 Arc::clone(&scopes),
                 Arc::clone(&surface),
                 &exposed_tools,
+                runtime.clone(),
             );
             surfaces.push((surface, server));
         }

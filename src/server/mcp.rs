@@ -69,10 +69,27 @@ pub struct DbtNovaServer {
     scopes: Arc<ScopeManager>,
     surface: Arc<SurfacePolicy>,
     tool_router: ToolRouter<Self>,
-    metrics: Arc<ToolMetricsStore>,
-    rate_limiter: Arc<OnceLock<Option<Arc<ToolRateLimiter>>>>,
-    search_concurrency: Arc<OnceLock<Option<Arc<ConcurrencyLimiter>>>>,
-    sql_concurrency: Arc<OnceLock<Option<Arc<ConcurrencyLimiter>>>>,
+    runtime: DbtNovaRuntime,
+}
+
+/// Process-wide runtime shared by every surface server in the process.
+#[derive(Clone)]
+pub(crate) struct DbtNovaRuntime {
+    pub(crate) metrics: Arc<ToolMetricsStore>,
+    pub(crate) rate_limiter: Arc<OnceLock<Option<Arc<ToolRateLimiter>>>>,
+    pub(crate) search_concurrency: Arc<OnceLock<Option<Arc<ConcurrencyLimiter>>>>,
+    pub(crate) sql_concurrency: Arc<OnceLock<Option<Arc<ConcurrencyLimiter>>>>,
+}
+
+impl DbtNovaRuntime {
+    pub(crate) fn new() -> Self {
+        Self {
+            metrics: Arc::new(ToolMetricsStore::default()),
+            rate_limiter: Arc::new(OnceLock::new()),
+            search_concurrency: Arc::new(OnceLock::new()),
+            sql_concurrency: Arc::new(OnceLock::new()),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -115,6 +132,17 @@ impl DbtNovaServer {
         surface: Arc<SurfacePolicy>,
         exposed_tools: &BTreeSet<String>,
     ) -> Self {
+        Self::new_with_scopes_shared(scopes, surface, exposed_tools, DbtNovaRuntime::new())
+    }
+
+    /// Create a surface server that shares process-wide metrics and limiters.
+    #[must_use]
+    pub(crate) fn new_with_scopes_shared(
+        scopes: Arc<ScopeManager>,
+        surface: Arc<SurfacePolicy>,
+        exposed_tools: &BTreeSet<String>,
+        runtime: DbtNovaRuntime,
+    ) -> Self {
         let mut tool_router = Self::tool_router();
         filter_tool_router(&mut tool_router, exposed_tools);
         if disable_tool_schemas() {
@@ -125,16 +153,13 @@ impl DbtNovaServer {
             scopes,
             surface,
             tool_router,
-            metrics: Arc::new(ToolMetricsStore::default()),
-            rate_limiter: Arc::new(OnceLock::new()),
-            search_concurrency: Arc::new(OnceLock::new()),
-            sql_concurrency: Arc::new(OnceLock::new()),
+            runtime,
         }
     }
 
     #[must_use]
     pub(crate) fn tool_metrics(&self) -> Arc<ToolMetricsStore> {
-        Arc::clone(&self.metrics)
+        Arc::clone(&self.runtime.metrics)
     }
 
     fn serialization_error_response(err: &impl std::fmt::Display) -> String {
@@ -347,10 +372,10 @@ use response_budget::{apply_mcp_next_offset_meta, apply_mcp_response_budget};
 
 impl DbtNovaServer {
     fn record_metrics(&self, tool: &str, persona: Option<&str>, duration_ms: u64, success: bool) {
-        self.metrics.record(tool, duration_ms, success);
+        self.runtime.metrics.record(tool, duration_ms, success);
         if let Some(persona) = persona {
             let key = format!("{}.{}", tool, persona.to_lowercase());
-            self.metrics.record(&key, duration_ms, success);
+            self.runtime.metrics.record(&key, duration_ms, success);
         }
     }
 
@@ -376,7 +401,7 @@ impl DbtNovaServer {
     }
 
     fn check_rate_limit(&self, tool: &str, config: &crate::config::DbtNovaConfig) -> bool {
-        let limiter = self.rate_limiter.get_or_init(|| {
+        let limiter = self.runtime.rate_limiter.get_or_init(|| {
             if config.tool_rate_limits.trim().is_empty() {
                 return None;
             }
@@ -399,6 +424,7 @@ impl DbtNovaServer {
         timeout: Option<Duration>,
     ) -> Result<Option<ConcurrencyPermit>, DbtNovaError> {
         let concurrency = self
+            .runtime
             .search_concurrency
             .get_or_init(|| ConcurrencyLimiter::for_search(config).map(Arc::new));
         let Some(concurrency) = concurrency.as_ref() else {
@@ -413,6 +439,7 @@ impl DbtNovaServer {
         timeout: Option<Duration>,
     ) -> Result<Option<ConcurrencyPermit>, DbtNovaError> {
         let concurrency = self
+            .runtime
             .sql_concurrency
             .get_or_init(|| ConcurrencyLimiter::for_sql(config).map(Arc::new));
         let Some(concurrency) = concurrency.as_ref() else {
@@ -538,7 +565,7 @@ const SQL_CONCURRENCY_LABELS: ConcurrencyLabels = ConcurrencyLabels {
 };
 
 #[derive(Debug, Clone)]
-struct ConcurrencyLimiter {
+pub(crate) struct ConcurrencyLimiter {
     slots: Arc<Semaphore>,
     queue: Option<Arc<Semaphore>>,
     max_slots: usize,
@@ -1351,6 +1378,9 @@ impl DbtNovaServer {
                 .surface
                 .allowed_manifest_ids(&self.scopes.manifest_ids());
             scopes.retain(|view| allowed.iter().any(|id| id == &view.manifest_id));
+            for view in &mut scopes {
+                view.source_hint.clone_from(&view.source_kind);
+            }
         }
         let restricted = !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All);
         let process_default = if restricted {
@@ -1407,7 +1437,7 @@ impl DbtNovaServer {
         };
         if let Some(base) = payload.as_object_mut() {
             if let Some(searcher) = searcher.as_ref() {
-                let concurrency = self.search_concurrency.get_or_init(|| {
+                let concurrency = self.runtime.search_concurrency.get_or_init(|| {
                     ConcurrencyLimiter::for_search(searcher.config()).map(Arc::new)
                 });
                 let snapshot = concurrency.as_ref().map_or_else(
@@ -1416,6 +1446,7 @@ impl DbtNovaServer {
                 );
                 base.insert("search_concurrency".to_string(), snapshot);
                 let sql_concurrency = self
+                    .runtime
                     .sql_concurrency
                     .get_or_init(|| ConcurrencyLimiter::for_sql(searcher.config()).map(Arc::new));
                 let sql_snapshot = sql_concurrency.as_ref().map_or_else(
@@ -1435,7 +1466,7 @@ impl DbtNovaServer {
             }
         }
         if let Some(base) = payload.as_object_mut() {
-            base.insert("tool_metrics".to_string(), self.metrics.snapshot());
+            base.insert("tool_metrics".to_string(), self.runtime.metrics.snapshot());
         }
         let response = match serde_json::to_value(SuccessResponse::new(payload, 1)) {
             Ok(response) => response,

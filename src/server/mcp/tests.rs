@@ -8,6 +8,22 @@ use super::*;
 use crate::tests::common::fixture_manifest_path_string;
 use crate::tools::catalog::MCP_TOOL_NAMES;
 
+#[test]
+fn runtime_clone_shares_process_state() {
+    let runtime = DbtNovaRuntime::new();
+    let clone = runtime.clone();
+    assert!(Arc::ptr_eq(&runtime.metrics, &clone.metrics));
+    assert!(Arc::ptr_eq(&runtime.rate_limiter, &clone.rate_limiter));
+    assert!(Arc::ptr_eq(
+        &runtime.search_concurrency,
+        &clone.search_concurrency
+    ));
+    assert!(Arc::ptr_eq(
+        &runtime.sql_concurrency,
+        &clone.sql_concurrency
+    ));
+}
+
 fn scoped<T>(params: T) -> Parameters<Scoped<T>> {
     Parameters(Scoped {
         manifest_id: None,

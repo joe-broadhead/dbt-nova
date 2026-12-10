@@ -60,6 +60,11 @@ No provider is reported as `enforced` without code-level evidence. Treat
 - Unknown user-defined functions are not inspected by name. A warehouse UDF can
   still have side effects; provision read-only credentials. The provider tables
   cover the known dangerous families, not every extension.
+- System tables and views (`INFORMATION_SCHEMA`, `ACCOUNT_USAGE`, and provider
+  equivalents) are not blocked. A credential with access to them can read
+  account metadata; grant only what the deployment needs.
+- "Fail-closed" applies to statement shape. Function and external-access rules
+  are denylists, so an unknown provider extension is not denied by name.
 - The statement policy cannot prove that a credential is read-only.
 - A parse failure denies the statement, so a valid provider-specific statement
   may be rejected until the parser or dialect mapping learns it. This is

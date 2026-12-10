@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -23,6 +24,42 @@ pub struct ConfigValidateData {
     pub storage_instance_id: String,
     pub embedding_cache_dir: String,
     pub checklist: ConfigValidationChecklist,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<DeployValidation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeployValidation {
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub default_scope: String,
+    pub default_surface: String,
+    pub pinned_scopes: Vec<String>,
+    pub scope_max_resident: usize,
+    pub scopes: Vec<DeployScopeValidation>,
+    pub surfaces: Vec<DeploySurfaceValidation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeployScopeValidation {
+    pub manifest_id: String,
+    pub storage_instance_id: String,
+    pub sql_provider: String,
+    pub sql_max_row_limit: u64,
+    pub sql_max_byte_limit: u64,
+    pub sql_max_chunks: usize,
+    pub source_kind: String,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeploySurfaceValidation {
+    pub name: String,
+    pub default_manifest_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<String>,
+    pub allowed_manifest_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,12 +327,85 @@ fn redacted_config_show_value(config: &DbtNovaConfig) -> Result<JsonValue> {
 }
 
 fn build_config_validate_payload(config: &DbtNovaConfig) -> ConfigValidateData {
+    let deploy = build_deploy_validation(config);
+    let valid = deploy.as_ref().is_none_or(|deploy| deploy.error.is_none());
     ConfigValidateData {
-        valid: true,
+        valid,
         runtime_preset: config.runtime_preset.as_str().to_string(),
         storage_instance_id: config.storage_instance_id.clone(),
         embedding_cache_dir: config.search.embedding_cache_dir.clone(),
         checklist: build_validation_checklist(config),
+        deploy,
+    }
+}
+
+fn build_deploy_validation(config: &DbtNovaConfig) -> Option<DeployValidation> {
+    if config.deploy_file.trim().is_empty() {
+        return None;
+    }
+    let active = config.manifest_id.trim();
+    let active_override = if active.is_empty() || active == "default" {
+        None
+    } else {
+        Some(active)
+    };
+    match crate::deploy::DeployPlan::load(
+        Path::new(config.deploy_file.trim()),
+        config,
+        active_override,
+    ) {
+        Ok(plan) => {
+            let all_ids = plan.manifest_ids();
+            let mut pinned = std::collections::BTreeSet::from([plan.default_scope.clone()]);
+            for surface in &plan.surfaces {
+                pinned.insert(surface.default_manifest_id.clone());
+            }
+            Some(DeployValidation {
+                configured: true,
+                error: None,
+                default_scope: plan.default_scope.clone(),
+                default_surface: plan.default_surface.clone(),
+                pinned_scopes: pinned.into_iter().collect(),
+                scope_max_resident: plan.scope_max_resident,
+                scopes: plan
+                    .scopes
+                    .values()
+                    .map(|scope| DeployScopeValidation {
+                        manifest_id: scope.manifest_id.clone(),
+                        storage_instance_id: scope.config.storage_instance_id.clone(),
+                        sql_provider: scope.config.sql_provider.clone(),
+                        sql_max_row_limit: scope.config.sql_max_row_limit,
+                        sql_max_byte_limit: scope.config.sql_max_byte_limit,
+                        sql_max_chunks: scope.config.sql_max_chunks,
+                        source_kind: scope.source_kind.to_string(),
+                        status: scope
+                            .validation_error
+                            .clone()
+                            .unwrap_or_else(|| "ok".to_string()),
+                    })
+                    .collect(),
+                surfaces: plan
+                    .surfaces
+                    .iter()
+                    .map(|surface| DeploySurfaceValidation {
+                        name: surface.name.clone(),
+                        default_manifest_id: surface.default_manifest_id.clone(),
+                        tool_profile: surface.tool_profile.clone(),
+                        allowed_manifest_ids: surface.allowed_manifest_ids(&all_ids),
+                    })
+                    .collect(),
+            })
+        }
+        Err(error) => Some(DeployValidation {
+            configured: true,
+            error: Some(error.to_string()),
+            default_scope: String::new(),
+            default_surface: String::new(),
+            pinned_scopes: Vec::new(),
+            scope_max_resident: config.scope_max_resident,
+            scopes: Vec::new(),
+            surfaces: Vec::new(),
+        }),
     }
 }
 
@@ -540,8 +650,8 @@ mod tests {
     use std::fs;
 
     use super::{
-        build_config_show_tool_response, build_config_validate_tool_response, config_for_show,
-        validate_runtime_config,
+        build_config_show_tool_response, build_config_validate_payload,
+        build_config_validate_tool_response, config_for_show, validate_runtime_config,
     };
     use crate::cli::args::ConfigShowArgs;
     use crate::config::{
@@ -943,5 +1053,36 @@ mod tests {
             validated.manifest_uri,
             "dbfs:/FileStore/manifests/prod/manifest.json"
         );
+    }
+
+    #[test]
+    fn config_validate_reports_deploy_scopes() {
+        let temp = TempDir::new().expect("temp dir");
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let deploy_path = temp.path().join("nova.deploy.yaml");
+        fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {}\n    storage:\n      instance_id: cfg-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {}\n    storage:\n      instance_id: cfg-prod\n      dir: {}\nsurfaces:\n  - name: local\n    scopes: [\"*\"]\n",
+                manifest.display(),
+                temp.path().join("dev-storage").display(),
+                manifest.display(),
+                temp.path().join("prod-storage").display()
+            ),
+        )
+        .expect("write deploy file");
+        let config = DbtNovaConfig {
+            deploy_file: deploy_path.display().to_string(),
+            manifest_path: String::new(),
+            ..DbtNovaConfig::default()
+        };
+        let payload = build_config_validate_payload(&config);
+        let deploy = payload.deploy.expect("deploy validation");
+        assert!(payload.valid);
+        assert!(deploy.error.is_none());
+        assert_eq!(deploy.scopes.len(), 2);
+        assert_eq!(deploy.default_scope, "dev");
+        assert_eq!(deploy.surfaces.len(), 1);
     }
 }

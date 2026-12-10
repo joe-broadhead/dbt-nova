@@ -1319,7 +1319,8 @@ Includes `manifest_health` diagnostics for lineage metadata quality, including
 models with `ref(...)` calls but no manifest dependencies.
 
 When a SQL provider is configured, `health.sql.read_only` reports the provider,
-the statement policy version, an evidence list, and the external-access state.
+the active `manifest_id`, the statement policy version, an evidence list, and
+the external-access state.
 `posture=enforced` means Nova controls the execution surface (DuckDB);
 `posture=declared` means the warehouse credential is authoritative.
 
@@ -1341,8 +1342,9 @@ Returns `surface`, `deployment_contract`, `default_manifest_id`,
 `process_default_manifest_id`, `scope_stats` (`resident_count`,
 `max_resident`, `idle_ttl_secs`), and one entry per scope with
 `manifest_id`, `status` (`resident`/`configured`/`loading`/`failed`/`invalid`),
-`resident`, `storage_instance_id`, `sql_provider`, sanitized `source_kind` and
-`source_hint`, plus `last_error` when a load failed.
+`resident`, `storage_instance_id`, `sql_provider`, `read_only_posture`, sanitized
+`source_kind` and `source_hint`, plus `last_error` when a load failed. Restricted
+surfaces reduce `source_hint` to the source kind.
 
 A scope that is configured but not resident is loaded lazily on first use.
 Scopes outside the surface's grants are omitted. The tool takes no arguments.

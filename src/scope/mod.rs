@@ -27,6 +27,8 @@ pub struct ScopeView {
     pub resident: bool,
     pub storage_instance_id: String,
     pub sql_provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_posture: Option<&'static str>,
     pub source_kind: String,
     pub source_hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,6 +574,7 @@ impl ScopeManager {
                     resident: status_label == "resident",
                     storage_instance_id: String::new(),
                     sql_provider: String::new(),
+                    read_only_posture: None,
                     source_kind: "legacy".to_string(),
                     source_hint: "<process environment>".to_string(),
                     last_error,
@@ -606,6 +609,16 @@ impl ScopeManager {
                             resident: resident_entry.is_some(),
                             storage_instance_id: scope.config.storage_instance_id.clone(),
                             sql_provider: scope.config.sql_provider.clone(),
+                            read_only_posture: crate::warehouse::resolve_sql_provider(
+                                &scope.config,
+                            )
+                            .ok()
+                            .map(|provider| {
+                                provider
+                                    .read_only_capability(&scope.config)
+                                    .posture
+                                    .as_str()
+                            }),
                             source_kind: scope.source_kind.to_string(),
                             source_hint: scope.source_hint.clone(),
                             last_error: scope

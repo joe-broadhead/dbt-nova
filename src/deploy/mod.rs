@@ -51,8 +51,9 @@ pub enum SurfaceScopes {
 
 /// A surface is a scope-grant + tool-profile boundary.
 ///
-/// Authentication stays process-level in v1. Surfaces are the coarse
-/// authorization boundary that a hosted multi-user deployment needs first.
+/// Authentication stays process-level in v1. Surfaces are tool and scope
+/// exposure boundaries, not authorization: a hosted operator must apply a
+/// proxy ACL to each surface path.
 #[derive(Debug, Clone)]
 pub struct SurfacePolicy {
     pub name: String,
@@ -625,20 +626,35 @@ fn apply_sql_overrides(config: &mut DbtNovaConfig, sql: &DeploySql) {
     {
         config.sql_provider = provider.to_string();
     }
+    // Scope caps may only tighten the process cap; a scope cannot raise an
+    // operator's limit. `min_poll_interval_ms` is a floor, so a stricter scope
+    // may only raise it.
     if let Some(value) = sql.max_row_limit {
-        config.sql_max_row_limit = value;
+        config.sql_max_row_limit = tighten_cap(config.sql_max_row_limit, value);
     }
     if let Some(value) = sql.max_byte_limit {
-        config.sql_max_byte_limit = value;
+        config.sql_max_byte_limit = tighten_cap(config.sql_max_byte_limit, value);
     }
     if let Some(value) = sql.max_chunks {
-        config.sql_max_chunks = value;
+        config.sql_max_chunks = if config.sql_max_chunks == 0 {
+            value
+        } else {
+            config.sql_max_chunks.min(value)
+        };
     }
     if let Some(value) = sql.max_poll_seconds {
-        config.sql_max_poll_seconds = value;
+        config.sql_max_poll_seconds = tighten_cap(config.sql_max_poll_seconds, value);
     }
     if let Some(value) = sql.min_poll_interval_ms {
-        config.sql_min_poll_interval_ms = value;
+        config.sql_min_poll_interval_ms = config.sql_min_poll_interval_ms.max(value);
+    }
+}
+
+fn tighten_cap(current: u64, scope: u64) -> u64 {
+    if current == 0 {
+        scope
+    } else {
+        current.min(scope)
     }
 }
 
@@ -1069,6 +1085,46 @@ scopes:
         assert_eq!(resolved.manifest_id, "analytics_prod");
         assert_eq!(resolved.storage_instance_id, "analytics-prod");
         assert_eq!(resolved.sql_provider, "snowflake");
+    }
+
+    #[test]
+    fn scope_caps_only_tighten_process_caps() {
+        let (_dir, path) = write_deploy(
+            r#"
+schema: nova.deploy/v1
+default_scope: dev
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+    sql:
+      max_row_limit: 10000
+      max_byte_limit: 900000000
+      max_chunks: 50
+      min_poll_interval_ms: 100
+"#,
+        );
+        let base = DbtNovaConfig {
+            sql_max_row_limit: 100,
+            sql_max_byte_limit: 1_000_000,
+            sql_max_chunks: 5,
+            sql_min_poll_interval_ms: 500,
+            deploy_file: path.display().to_string(),
+            ..base_config()
+        };
+        let resolved = resolve_deploy_config(base).expect("resolved");
+        assert_eq!(resolved.sql_max_row_limit, 100);
+        assert_eq!(resolved.sql_max_byte_limit, 1_000_000);
+        assert_eq!(resolved.sql_max_chunks, 5);
+        assert_eq!(resolved.sql_min_poll_interval_ms, 500);
+
+        let base = DbtNovaConfig {
+            sql_max_row_limit: 0,
+            deploy_file: path.display().to_string(),
+            ..base_config()
+        };
+        let resolved = resolve_deploy_config(base).expect("resolved");
+        assert_eq!(resolved.sql_max_row_limit, 10_000);
     }
 
     #[test]
