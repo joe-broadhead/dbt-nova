@@ -496,9 +496,7 @@ async fn http_liveness() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-async fn http_readiness(
-    State(state): State<HostedProbeState>,
-) -> (StatusCode, Json<serde_json::Value>) {
+async fn default_scope_readiness(state: &HostedProbeState) -> (bool, serde_json::Value) {
     let default_id = &state.surface.default_manifest_id;
     let views = state.scopes.views().await;
     let view = views.iter().find(|view| &view.manifest_id == default_id);
@@ -518,6 +516,13 @@ async fn http_readiness(
             "ready_for_traffic": false,
         }),
     };
+    (ready, payload)
+}
+
+async fn http_readiness(
+    State(state): State<HostedProbeState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (ready, payload) = default_scope_readiness(&state).await;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -535,12 +540,7 @@ async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
         )
             .into_response();
     }
-    let default_id = &state.surface.default_manifest_id;
-    let views = state.scopes.views().await;
-    let ready = views
-        .iter()
-        .find(|view| &view.manifest_id == default_id)
-        .is_some_and(|view| view.status == "resident");
+    let (ready, _) = default_scope_readiness(&state).await;
     let body = state.metrics.prometheus_text(ready);
     (
         StatusCode::OK,
@@ -872,9 +872,10 @@ mod tests {
         std::fs::write(
             &deploy_path,
             format!(
-                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-prod\n      dir: {}\n",
+                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-prod\n      dir: {}\n  - manifest_id: staging\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-staging\n      dir: {}\n",
                 temp_dir.path().join("dev-storage").display(),
-                temp_dir.path().join("prod-storage").display()
+                temp_dir.path().join("prod-storage").display(),
+                temp_dir.path().join("staging-storage").display()
             ),
         )
         .expect("write deploy file");
@@ -910,9 +911,33 @@ mod tests {
             assert_eq!(status, axum::http::StatusCode::OK, "body: {body:?}");
             let _ = super::http_metrics(state).await;
         }
+        // Fill the pool past capacity and verify the default scope stays
+        // resident, so readiness does not flap or gate the pod out.
+        scopes
+            .acquire_for_surface(&surface, Some("prod"))
+            .await
+            .expect("prod load");
+        scopes
+            .acquire_for_surface(&surface, Some("staging"))
+            .await
+            .expect("staging load");
+        let state = axum::extract::State(super::HostedProbeState {
+            scopes: Arc::clone(&scopes),
+            surface: Arc::clone(&surface),
+            metrics: Arc::clone(&metrics),
+            metrics_enabled: true,
+        });
+        let (status, _) = super::http_readiness(state).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
         let stats = scopes.stats().await;
         assert_eq!(stats.loading_count, 0);
-        assert_eq!(stats.resident_count, 1);
+        assert!(
+            scopes
+                .existing_handle(&surface.default_manifest_id)
+                .await
+                .is_some(),
+            "the default scope must stay resident"
+        );
     }
 
     #[test]

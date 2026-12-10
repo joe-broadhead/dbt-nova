@@ -303,50 +303,67 @@ impl ScopeManager {
         manifest_id: &str,
         handle: ManifestSearchHandle,
     ) -> std::result::Result<ManifestSearchHandle, DbtNovaError> {
+        // Wait without the load lock so concurrent waiters can share the
+        // handle instead of serializing behind a completed load.
+        let result = handle.wait_ready().await;
+
         let load_lock = self.load_lock(state, manifest_id).await;
         let _guard = load_lock.lock().await;
 
-        let is_current = state
+        let in_loading = state
             .loading
             .lock()
             .await
             .get(manifest_id)
             .is_some_and(|current| current.same_handle(&handle));
+        let in_resident = state
+            .resident
+            .read()
+            .await
+            .get(manifest_id)
+            .is_some_and(|resident| resident.handle.same_handle(&handle));
 
-        match handle.wait_ready().await {
+        match result {
             Ok(_) => {
-                if is_current {
-                    let previous = state.resident.write().await.insert(
-                        manifest_id.to_string(),
-                        Resident {
-                            handle: handle.clone(),
-                            last_used: Instant::now(),
-                        },
-                    );
-                    state.loading.lock().await.remove(manifest_id);
-                    state.failed.write().await.remove(manifest_id);
-                    if let Some(previous) = previous
-                        && !previous.handle.same_handle(&handle)
-                    {
-                        previous.handle.shutdown();
-                    }
-                    self.evict_over_capacity(state, manifest_id).await;
-                } else {
-                    // A newer load owns this scope. Keep the searcher usable
-                    // for the waiting request but stop the extra refresh loop.
-                    handle.shutdown();
+                if in_resident {
+                    return Ok(handle);
                 }
+                if !in_loading {
+                    // A newer handle owns this scope. Keep this searcher usable
+                    // for the waiting request but stop its refresh loop.
+                    handle.shutdown();
+                    return Ok(handle);
+                }
+                let previous = state.resident.write().await.insert(
+                    manifest_id.to_string(),
+                    Resident {
+                        handle: handle.clone(),
+                        last_used: Instant::now(),
+                    },
+                );
+                state.loading.lock().await.remove(manifest_id);
+                state.failed.write().await.remove(manifest_id);
+                if let Some(previous) = previous
+                    && !previous.handle.same_handle(&handle)
+                {
+                    previous.handle.shutdown();
+                }
+                self.evict_over_capacity(state, manifest_id).await;
                 Ok(handle)
             }
             Err(error) => {
-                if is_current {
+                let raw_source = state
+                    .scopes
+                    .get(manifest_id)
+                    .map_or("", |scope| scope.source_raw.as_str());
+                let message = sanitize_scope_error(&error.to_string(), raw_source);
+                if in_resident {
+                    // The resident handle is newer; do not disturb it.
+                    return Err(manifest_load_failed(manifest_id, &message));
+                }
+                handle.shutdown();
+                if in_loading {
                     state.loading.lock().await.remove(manifest_id);
-                    handle.shutdown();
-                    let raw_source = state
-                        .scopes
-                        .get(manifest_id)
-                        .map_or("", |scope| scope.source_raw.as_str());
-                    let message = sanitize_scope_error(&error.to_string(), raw_source);
                     state.failed.write().await.insert(
                         manifest_id.to_string(),
                         Failure {
@@ -354,14 +371,7 @@ impl ScopeManager {
                             attempted_at: Instant::now(),
                         },
                     );
-                    return Err(manifest_load_failed(manifest_id, &message));
                 }
-                handle.shutdown();
-                let raw_source = state
-                    .scopes
-                    .get(manifest_id)
-                    .map_or("", |scope| scope.source_raw.as_str());
-                let message = sanitize_scope_error(&error.to_string(), raw_source);
                 Err(manifest_load_failed(manifest_id, &message))
             }
         }
@@ -486,6 +496,7 @@ impl ScopeManager {
                 .iter()
                 .filter(|(manifest_id, entry)| {
                     manifest_id.as_str() != keep
+                        && manifest_id.as_str() != self.default_manifest_id
                         && now.duration_since(entry.last_used) >= self.idle_ttl
                 })
                 .map(|(manifest_id, _)| manifest_id.clone())
@@ -512,7 +523,9 @@ impl ScopeManager {
         }
         let mut candidates = resident
             .iter()
-            .filter(|(manifest_id, _)| manifest_id.as_str() != keep)
+            .filter(|(manifest_id, _)| {
+                manifest_id.as_str() != keep && manifest_id.as_str() != self.default_manifest_id
+            })
             .map(|(manifest_id, entry)| (manifest_id.clone(), entry.last_used))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|(_, last_used)| *last_used);
@@ -744,129 +757,92 @@ mod tests {
         assert!(views.iter().all(|view| !view.resident));
     }
 
-    #[test]
-    fn lazy_loads_and_evicts_scopes() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+    fn configure_scope(scope: &mut ScopePlan, temp: &tempfile::TempDir, name: &str) {
+        scope.config.storage_dir = temp
+            .path()
+            .join(format!("{name}-storage"))
+            .to_string_lossy()
+            .to_string();
+        scope.config.manifest_refresh_secs = 0;
+        scope.config.search.enable_vector_search = false;
+        scope.config.search.enable_sparse_search = false;
+        scope.config.search.enable_reranker = false;
+    }
+
+    fn three_scope_manager(temp: &tempfile::TempDir) -> (Arc<ScopeManager>, SurfacePolicy) {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/minimal.json");
         let manifest = manifest.to_string_lossy().to_string();
-
         let mut dev = scope_plan("dev", &manifest, "dev");
-        dev.config.storage_dir = temp
-            .path()
-            .join("dev-storage")
-            .to_string_lossy()
-            .to_string();
-        dev.config.manifest_refresh_secs = 0;
-        dev.config.search.enable_vector_search = false;
-        dev.config.search.enable_sparse_search = false;
-        dev.config.search.enable_reranker = false;
+        configure_scope(&mut dev, temp, "dev");
         let mut prod = scope_plan("prod", &manifest, "prod");
-        prod.config.storage_dir = temp
-            .path()
-            .join("prod-storage")
-            .to_string_lossy()
-            .to_string();
-        prod.config.manifest_refresh_secs = 0;
-        prod.config.search.enable_vector_search = false;
-        prod.config.search.enable_sparse_search = false;
-        prod.config.search.enable_reranker = false;
-
-        let manager = ScopeManager::from_plan(plan_with(vec![dev, prod], 1));
+        configure_scope(&mut prod, temp, "prod");
+        let mut staging = scope_plan("staging", &manifest, "staging");
+        configure_scope(&mut staging, temp, "staging");
+        let manager = Arc::new(ScopeManager::from_plan(plan_with(
+            vec![dev, prod, staging],
+            1,
+        )));
         let surface = SurfacePolicy {
             name: "local".to_string(),
             scopes: crate::deploy::SurfaceScopes::All,
             default_manifest_id: "dev".to_string(),
             tool_profile: None,
         };
+        (manager, surface)
+    }
+
+    fn resident_ids(views: &[ScopeView]) -> Vec<String> {
+        views
+            .iter()
+            .filter(|view| view.resident)
+            .map(|view| view.manifest_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn lazy_loads_and_evicts_scopes() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (manager, surface) = three_scope_manager(&temp);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             manager
                 .acquire_for_surface(&surface, Some("dev"))
                 .await
                 .expect("dev loads");
-            let views = manager.views().await;
-            assert_eq!(
-                views
-                    .iter()
-                    .find(|view| view.manifest_id == "dev")
-                    .unwrap()
-                    .status,
-                "resident"
+            manager
+                .acquire_for_surface(&surface, Some("prod"))
+                .await
+                .expect("prod loads");
+            assert_eq!(resident_ids(&manager.views().await).len(), 2);
+
+            manager
+                .acquire_for_surface(&surface, Some("staging"))
+                .await
+                .expect("staging loads");
+            let resident = resident_ids(&manager.views().await);
+            assert!(resident.contains(&"dev".to_string()), "default is pinned");
+            assert!(resident.contains(&"staging".to_string()));
+            assert!(
+                !resident.contains(&"prod".to_string()),
+                "the LRU non-default scope is evicted"
             );
 
             manager
                 .acquire_for_surface(&surface, Some("prod"))
                 .await
-                .expect("prod loads");
-            let views = manager.views().await;
-            let dev_view = views.iter().find(|view| view.manifest_id == "dev").unwrap();
-            let prod_view = views
-                .iter()
-                .find(|view| view.manifest_id == "prod")
-                .unwrap();
-            assert!(!dev_view.resident, "max_resident=1 should evict dev");
-            assert!(prod_view.resident);
-
-            manager
-                .acquire_for_surface(&surface, Some("dev"))
-                .await
-                .expect("dev reloads");
-            let views = manager.views().await;
-            assert!(
-                views
-                    .iter()
-                    .find(|view| view.manifest_id == "dev")
-                    .unwrap()
-                    .resident,
-                "dev should reload on demand"
-            );
-            assert!(
-                !views
-                    .iter()
-                    .find(|view| view.manifest_id == "prod")
-                    .unwrap()
-                    .resident,
-                "prod should be evicted again"
-            );
+                .expect("prod reloads");
+            let resident = resident_ids(&manager.views().await);
+            assert!(resident.contains(&"dev".to_string()));
+            assert!(resident.contains(&"prod".to_string()));
+            assert!(!resident.contains(&"staging".to_string()));
         });
     }
 
     #[test]
     fn preload_completes_residency_and_eviction_cancels_the_old_handle() {
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/minimal.json");
-        let manifest = manifest.to_string_lossy().to_string();
-
-        let mut dev = scope_plan("dev", &manifest, "dev");
-        dev.config.storage_dir = temp
-            .path()
-            .join("dev-storage")
-            .to_string_lossy()
-            .to_string();
-        dev.config.manifest_refresh_secs = 0;
-        dev.config.search.enable_vector_search = false;
-        dev.config.search.enable_sparse_search = false;
-        dev.config.search.enable_reranker = false;
-        let mut prod = scope_plan("prod", &manifest, "prod");
-        prod.config.storage_dir = temp
-            .path()
-            .join("prod-storage")
-            .to_string_lossy()
-            .to_string();
-        prod.config.manifest_refresh_secs = 0;
-        prod.config.search.enable_vector_search = false;
-        prod.config.search.enable_sparse_search = false;
-        prod.config.search.enable_reranker = false;
-
-        let manager = Arc::new(ScopeManager::from_plan(plan_with(vec![dev, prod], 1)));
-        let surface = SurfacePolicy {
-            name: "local".to_string(),
-            scopes: crate::deploy::SurfaceScopes::All,
-            default_manifest_id: "dev".to_string(),
-            tool_profile: None,
-        };
+        let (manager, surface) = three_scope_manager(&temp);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let dev_handle = manager
@@ -875,18 +851,6 @@ mod tests {
                 .expect("dev preload");
             dev_handle.wait_ready().await.expect("dev ready");
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let views = manager.views().await;
-            assert_eq!(
-                views
-                    .iter()
-                    .find(|view| view.manifest_id == "dev")
-                    .unwrap()
-                    .status,
-                "resident"
-            );
-            let stats = manager.stats().await;
-            assert_eq!(stats.resident_count, 1);
-            assert_eq!(stats.loading_count, 0);
 
             let prod_handle = manager
                 .preload_for_surface(&surface, Some("prod"))
@@ -894,57 +858,30 @@ mod tests {
                 .expect("prod preload");
             prod_handle.wait_ready().await.expect("prod ready");
             tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let staging_handle = manager
+                .preload_for_surface(&surface, Some("staging"))
+                .await
+                .expect("staging preload");
+            staging_handle.wait_ready().await.expect("staging ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert!(!dev_handle.is_shutdown(), "the default scope is pinned");
             assert!(
-                dev_handle.is_shutdown(),
+                prod_handle.is_shutdown(),
                 "eviction must cancel the old refresh loop"
             );
             let views = manager.views().await;
-            assert_eq!(
-                views
-                    .iter()
-                    .find(|view| view.manifest_id == "prod")
-                    .unwrap()
-                    .status,
-                "resident"
-            );
+            let views_resident = resident_ids(&views);
+            assert!(views_resident.contains(&"dev".to_string()));
+            assert!(views_resident.contains(&"staging".to_string()));
         });
     }
 
     #[test]
     fn existing_handle_does_not_start_a_load() {
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/minimal.json");
-        let manifest = manifest.to_string_lossy().to_string();
-
-        let mut dev = scope_plan("dev", &manifest, "dev");
-        dev.config.storage_dir = temp
-            .path()
-            .join("dev-storage")
-            .to_string_lossy()
-            .to_string();
-        dev.config.manifest_refresh_secs = 0;
-        dev.config.search.enable_vector_search = false;
-        dev.config.search.enable_sparse_search = false;
-        dev.config.search.enable_reranker = false;
-        let mut prod = scope_plan("prod", &manifest, "prod");
-        prod.config.storage_dir = temp
-            .path()
-            .join("prod-storage")
-            .to_string_lossy()
-            .to_string();
-        prod.config.manifest_refresh_secs = 0;
-        prod.config.search.enable_vector_search = false;
-        prod.config.search.enable_sparse_search = false;
-        prod.config.search.enable_reranker = false;
-
-        let manager = Arc::new(ScopeManager::from_plan(plan_with(vec![dev, prod], 1)));
-        let surface = SurfacePolicy {
-            name: "local".to_string(),
-            scopes: crate::deploy::SurfaceScopes::All,
-            default_manifest_id: "dev".to_string(),
-            tool_profile: None,
-        };
+        let (manager, surface) = three_scope_manager(&temp);
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let dev_handle = manager
@@ -961,21 +898,42 @@ mod tests {
             prod_handle.wait_ready().await.expect("prod ready");
             tokio::time::sleep(Duration::from_millis(50)).await;
 
-            // Probe-style lookups must not reload the evicted dev scope.
             for _ in 0..5 {
-                assert!(manager.existing_handle("dev").await.is_none());
+                assert!(manager.existing_handle("staging").await.is_none());
             }
             let stats = manager.stats().await;
             assert_eq!(stats.loading_count, 0);
-            assert_eq!(stats.resident_count, 1);
-            let views = manager.views().await;
-            assert!(
-                views
-                    .iter()
-                    .find(|view| view.manifest_id == "prod")
-                    .unwrap()
-                    .resident
+            assert_eq!(stats.resident_count, 2);
+        });
+    }
+
+    #[test]
+    fn concurrent_cold_loads_keep_the_resident_handle_refreshing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (manager, surface) = three_scope_manager(&temp);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            manager
+                .acquire_for_surface(&surface, Some("dev"))
+                .await
+                .expect("dev loads");
+            let (first, second) = tokio::join!(
+                manager.acquire_for_surface(&surface, Some("prod")),
+                manager.acquire_for_surface(&surface, Some("prod")),
             );
+            first.expect("first prod request");
+            second.expect("second prod request");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let handle = manager
+                .existing_handle("prod")
+                .await
+                .expect("prod is resident");
+            assert!(
+                !handle.is_shutdown(),
+                "a concurrent waiter must not stop the resident refresh loop"
+            );
+            assert_eq!(manager.stats().await.loading_count, 0);
         });
     }
 
