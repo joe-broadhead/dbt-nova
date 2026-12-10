@@ -100,6 +100,26 @@ reloads the scope.
 `list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
 `invalid` scopes, plus the residency pool stats.
 
+## Per-call selection
+
+Manifest-backed tools accept an optional `manifest_id` argument:
+
+```json
+{"name":"search","arguments":{"query":"orders","manifest_id":"analytics_prod"}}
+```
+
+The CLI `tool call` path accepts the same JSON field:
+
+```bash
+dbt-nova tool call search --params-json '{"query":"orders","manifest_id":"analytics_prod"}'
+```
+
+Omit it to use the surface default. The id must be allowed by the surface and
+declared in the deployment file. Unknown or disallowed ids fail explicitly
+with `INVALID_PARAMS` and a `details.reason` (`manifest_not_found`,
+`manifest_not_allowed_for_surface`, or `manifest_load_failed`). A request for a
+configured but non-resident scope loads it lazily.
+
 ## Precedence and conflicts
 
 1. Process environment and CLI set the base configuration.

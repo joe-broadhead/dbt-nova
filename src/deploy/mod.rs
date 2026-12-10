@@ -116,6 +116,33 @@ pub fn load_deploy_plan(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
     DeployPlan::load(Path::new(deploy_file), config, active_override).map(Some)
 }
 
+/// Re-select a scope for an explicit per-call `manifest_id`.
+///
+/// # Errors
+/// Returns an error when the id is not configured or the deployment file is invalid.
+pub fn select_deploy_scope(config: &DbtNovaConfig, manifest_id: &str) -> Result<DbtNovaConfig> {
+    if config.deploy_file.trim().is_empty() {
+        if manifest_id == "default" {
+            return Ok(config.clone());
+        }
+        return Err(DbtNovaError::InvalidParams(format!(
+            "manifest_id '{manifest_id}' is not configured; no deployment file is active"
+        )));
+    }
+    let plan = DeployPlan::load(
+        Path::new(config.deploy_file.trim()),
+        config,
+        Some(manifest_id),
+    )?;
+    let active = plan.scopes.get(&plan.default_scope).ok_or_else(|| {
+        DbtNovaError::InvalidParams(format!(
+            "active scope '{}' is not present in the deployment plan",
+            plan.default_scope
+        ))
+    })?;
+    Ok(active.config.clone())
+}
+
 /// Resolve the active scope config for one-shot CLI commands.
 ///
 /// # Errors
@@ -479,7 +506,7 @@ fn build_scope_plan(
     let source_hint = match (&scope.manifest.path, &scope.manifest.uri) {
         (Some(path), None) => {
             let resolved = resolve_relative(base_dir, path);
-            config.manifest_path = resolved.clone();
+            config.manifest_path.clone_from(&resolved);
             config.manifest_path_explicit = true;
             config.manifest_uri.clear();
             resolved
@@ -541,7 +568,7 @@ fn build_scope_plan(
         config.recipes_dir = resolve_relative(base_dir, recipes_dir);
     }
 
-    config.manifest_id = scope.manifest_id.clone();
+    config.manifest_id.clone_from(&scope.manifest_id);
     config.deploy_file = deploy_file.display().to_string();
     config.ensure_storage_instance_id();
 
@@ -619,8 +646,6 @@ fn source_kind(source: &str) -> &'static str {
         "gcs"
     } else if lower.starts_with("dbfs://") {
         "dbfs"
-    } else if lower.starts_with("file://") {
-        "file"
     } else {
         "file"
     }

@@ -44,12 +44,13 @@ use crate::params::{
     GetContextParams, GetEntityParams, GetEvalGateParams, GetEvalHistoryParams, GetImpactParams,
     GetLineageParams, GetMetadataAuditParams, GetMetadataScoreParams, GetRecipeParams,
     GetSqlParams, GetTestCoverageParams, GetUndocumentedParams, IndicatorInventoryParams,
-    InitEvalSuiteParams, ListEntitiesParams, ModellingConsistencyReportParams, PaginationParams,
-    ParentGroupMode, ReloadManifestParams, RunAgentEvalParams, RunEvalParams, RunRecipeParams,
-    SearchColumnsParams, SearchIndicatorParams, SearchParams, SearchRecipesParams,
-    StorageCleanupParams, StorageInspectParams, StoragePruneParams, TraceInspectParams,
-    TraceRedactParams, TraceReplayParams, TraceSummarizeParams, ValidateDagParams,
-    ValidateEvalSuiteParams, ValidateNovaMetaParams, WarmManifestParams,
+    InitEvalSuiteParams, ListEntitiesParams, ManifestSelectorParams,
+    ModellingConsistencyReportParams, PaginationParams, ParentGroupMode, ReloadManifestParams,
+    RunAgentEvalParams, RunEvalParams, RunRecipeParams, Scoped, SearchColumnsParams,
+    SearchIndicatorParams, SearchParams, SearchRecipesParams, StorageCleanupParams,
+    StorageInspectParams, StoragePruneParams, TraceInspectParams, TraceRedactParams,
+    TraceReplayParams, TraceSummarizeParams, ValidateDagParams, ValidateEvalSuiteParams,
+    ValidateNovaMetaParams, WarmManifestParams,
 };
 use crate::responses::{
     ManifestIdentity, SuccessResponse, attach_manifest_identity, attach_response_api_contract,
@@ -206,13 +207,14 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
         F: FnOnce(Arc<ManifestSearch>) -> Fut,
         Fut: Future<Output = Result<serde_json::Value, DbtNovaError>>,
     {
-        self.handle_async_result(tool, persona, |searcher| async move {
+        self.handle_async_result(tool, persona, manifest_id, |searcher| async move {
             f(searcher).await.map(|value| (value, None))
         })
         .await
@@ -222,13 +224,14 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
         F: FnOnce(Arc<ManifestSearch>) -> Fut,
         Fut: Future<Output = Result<(serde_json::Value, PaginationParams), DbtNovaError>>,
     {
-        self.handle_async_result(tool, persona, |searcher| async move {
+        self.handle_async_result(tool, persona, manifest_id, |searcher| async move {
             f(searcher)
                 .await
                 .map(|(value, pagination)| (value, Some(pagination)))
@@ -240,6 +243,7 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
@@ -248,7 +252,11 @@ impl DbtNovaServer {
     {
         let start = Instant::now();
         let mut success = false;
-        let searcher = match self.scopes.acquire_for_surface(&self.surface, None).await {
+        let searcher = match self
+            .scopes
+            .acquire_for_surface(&self.surface, manifest_id)
+            .await
+        {
             Ok(searcher) => searcher,
             Err(err) => {
                 let out = Self::error_response(&err);
@@ -413,13 +421,14 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
         F: FnOnce(Arc<ManifestSearch>) -> Fut,
         Fut: Future<Output = Result<serde_json::Value, DbtNovaError>>,
     {
-        self.handle_bounded_search_result(tool, persona, |searcher| async move {
+        self.handle_bounded_search_result(tool, persona, manifest_id, |searcher| async move {
             f(searcher).await.map(|value| (value, None))
         })
         .await
@@ -429,13 +438,14 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
         F: FnOnce(Arc<ManifestSearch>) -> Fut,
         Fut: Future<Output = Result<(serde_json::Value, PaginationParams), DbtNovaError>>,
     {
-        self.handle_bounded_search_result(tool, persona, |searcher| async move {
+        self.handle_bounded_search_result(tool, persona, manifest_id, |searcher| async move {
             f(searcher)
                 .await
                 .map(|(value, pagination)| (value, Some(pagination)))
@@ -447,6 +457,7 @@ impl DbtNovaServer {
         &self,
         tool: &'static str,
         persona: Option<&str>,
+        manifest_id: Option<&str>,
         f: F,
     ) -> ToolCallResponse
     where
@@ -454,24 +465,31 @@ impl DbtNovaServer {
         Fut: Future<Output = Result<(serde_json::Value, Option<PaginationParams>), DbtNovaError>>,
     {
         let search_started = Instant::now();
-        let search_timeout_ms = match self.scopes.acquire_for_surface(&self.surface, None).await {
+        let search_timeout_ms = match self
+            .scopes
+            .acquire_for_surface(&self.surface, manifest_id)
+            .await
+        {
             Ok(searcher) => searcher.config().search.search_timeout_ms as u64,
             Err(_) => 0,
         };
         let permit_timeout = remaining_timeout(search_started, search_timeout_ms);
-        let permit_result =
-            if let Ok(searcher) = self.scopes.acquire_for_surface(&self.surface, None).await {
-                self.acquire_search_permit(searcher.config(), permit_timeout)
-                    .await
-            } else {
-                Ok(None)
-            };
+        let permit_result = if let Ok(searcher) = self
+            .scopes
+            .acquire_for_surface(&self.surface, manifest_id)
+            .await
+        {
+            self.acquire_search_permit(searcher.config(), permit_timeout)
+                .await
+        } else {
+            Ok(None)
+        };
         let permit = match Self::permit_from_result(permit_result) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
         };
         let result = self
-            .handle_async_result(tool, persona, |searcher| async move {
+            .handle_async_result(tool, persona, manifest_id, |searcher| async move {
                 let future = f(searcher);
                 if search_timeout_ms == 0 {
                     return future.await;
@@ -748,17 +766,23 @@ impl DbtNovaServer {
         description = "Primary discovery tool. Use this to find entities by business terms, names, columns, tags, file paths, or SQL snippets. Start here when you don’t know the unique_id. Supports boolean operators and phrase queries. Returns ranked matches and highlights when enabled."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn search(&self, params: Parameters<SearchParams>) -> ToolCallResponse {
+    async fn search(&self, params: Parameters<Scoped<SearchParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         let persona = params.0.persona.clone();
-        self.handle_bounded_search_paged("search", persona.as_deref(), |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_search_defaults(&mut params, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .search(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        self.handle_bounded_search_paged(
+            "search",
+            persona.as_deref(),
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_search_defaults(&mut params, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .search(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -770,12 +794,14 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn search_indicator(
         &self,
-        params: Parameters<SearchIndicatorParams>,
+        params: Parameters<Scoped<SearchIndicatorParams>>,
     ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         let persona = params.0.persona.clone();
         self.handle_bounded_search_paged(
             "search_indicator",
             persona.as_deref(),
+            manifest_id.as_deref(),
             |searcher| async move {
                 let mut params = params.0;
                 apply_mcp_search_indicator_defaults(&mut params, searcher.config());
@@ -797,17 +823,23 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn indicator_inventory(
         &self,
-        params: Parameters<IndicatorInventoryParams>,
+        params: Parameters<Scoped<IndicatorInventoryParams>>,
     ) -> ToolCallResponse {
-        self.handle_bounded_search_paged("indicator_inventory", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .indicator_inventory(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_bounded_search_paged(
+            "indicator_inventory",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .indicator_inventory(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -817,16 +849,25 @@ impl DbtNovaServer {
         description = "Search columns by name, synonym, description, role, semantic_type, or example_values, and return the parent entity context for downstream modelling or analytics work."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn search_columns(&self, params: Parameters<SearchColumnsParams>) -> ToolCallResponse {
-        self.handle_bounded_search_paged("search_columns", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .search_columns(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+    async fn search_columns(
+        &self,
+        params: Parameters<Scoped<SearchColumnsParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_bounded_search_paged(
+            "search_columns",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .search_columns(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -838,17 +879,23 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn column_inventory(
         &self,
-        params: Parameters<ColumnInventoryParams>,
+        params: Parameters<Scoped<ColumnInventoryParams>>,
     ) -> ToolCallResponse {
-        self.handle_bounded_search_paged("column_inventory", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .column_inventory(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_bounded_search_paged(
+            "column_inventory",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .column_inventory(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -858,10 +905,17 @@ impl DbtNovaServer {
         description = "Compare effective grain between two entities, including time field, primary key, dimensions, and any grain variants sourced from entity-level or metric-level Nova metadata."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn compare_grains(&self, params: Parameters<CompareGrainsParams>) -> ToolCallResponse {
-        self.handle_bounded_search("compare_grains", None, |searcher| async move {
-            searcher.compare_grains(&params.0).await
-        })
+    async fn compare_grains(
+        &self,
+        params: Parameters<Scoped<CompareGrainsParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_bounded_search(
+            "compare_grains",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.compare_grains(&params.0).await },
+        )
         .await
     }
 
@@ -873,17 +927,23 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn find_entity_overlap(
         &self,
-        params: Parameters<FindEntityOverlapParams>,
+        params: Parameters<Scoped<FindEntityOverlapParams>>,
     ) -> ToolCallResponse {
-        self.handle_bounded_search_paged("find_entity_overlap", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .find_entity_overlap(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_bounded_search_paged(
+            "find_entity_overlap",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .find_entity_overlap(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -895,11 +955,13 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn modelling_consistency_report(
         &self,
-        params: Parameters<ModellingConsistencyReportParams>,
+        params: Parameters<Scoped<ModellingConsistencyReportParams>>,
     ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         self.handle_bounded_search_paged(
             "modelling_consistency_report",
             None,
+            manifest_id.as_deref(),
             |searcher| async move {
                 let mut params = params.0;
                 apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
@@ -919,12 +981,18 @@ impl DbtNovaServer {
         description = "Inspect one manifest entity after discovery. Returns compact, standard, or full detail; omit detail to use the active result profile. Use full only when raw manifest fields are needed, and provide resource_type when names are ambiguous."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_entity(&self, params: Parameters<GetEntityParams>) -> ToolCallResponse {
-        self.handle_async("get_entity", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
-            searcher.get_entity_data(&params).await
-        })
+    async fn get_entity(&self, params: Parameters<Scoped<GetEntityParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_entity",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
+                searcher.get_entity_data(&params).await
+            },
+        )
         .await
     }
 
@@ -934,17 +1002,26 @@ impl DbtNovaServer {
         description = "Inventory tool. List entities of a specific type (model, source, macro, doc, test, seed, snapshot, analysis, exposure, metric, group). Filter by package, tags, or database.schema when you need a scoped catalog."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn list_entities(&self, params: Parameters<ListEntitiesParams>) -> ToolCallResponse {
-        self.handle_async_paged("list_entities", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .list_entities(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+    async fn list_entities(
+        &self,
+        params: Parameters<Scoped<ListEntitiesParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async_paged(
+            "list_entities",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .list_entities(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -954,12 +1031,18 @@ impl DbtNovaServer {
         description = "Dependency map for impact analysis. Use direction='upstream' to see inputs or 'downstream' to see impacted dependents. Set depth to limit traversal and resource_types to filter results."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_lineage(&self, params: Parameters<GetLineageParams>) -> ToolCallResponse {
-        self.handle_async("get_lineage", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
-            searcher.get_lineage(&params).await
-        })
+    async fn get_lineage(&self, params: Parameters<Scoped<GetLineageParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_lineage",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
+                searcher.get_lineage(&params).await
+            },
+        )
         .await
     }
 
@@ -969,10 +1052,14 @@ impl DbtNovaServer {
         description = "Retrieve model SQL. Use compiled=true for rendered SQL (actual runtime query) and compiled=false for raw SQL with Jinja. Best used when validating logic or debugging."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_sql(&self, params: Parameters<GetSqlParams>) -> ToolCallResponse {
-        self.handle_async("get_sql", None, |searcher| async move {
-            searcher.get_sql(&params.0).await
-        })
+    async fn get_sql(&self, params: Parameters<Scoped<GetSqlParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_sql",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_sql(&params.0).await },
+        )
         .await
     }
 
@@ -982,10 +1069,14 @@ impl DbtNovaServer {
         description = "Schema inspection. Returns column names, descriptions, data types, and constraints for a model or source. Use for column discovery and documentation checks."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_columns(&self, params: Parameters<GetColumnsParams>) -> ToolCallResponse {
-        self.handle_async("get_columns", None, |searcher| async move {
-            searcher.get_columns(&params.0).await
-        })
+    async fn get_columns(&self, params: Parameters<Scoped<GetColumnsParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_columns",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_columns(&params.0).await },
+        )
         .await
     }
 
@@ -995,10 +1086,17 @@ impl DbtNovaServer {
         description = "Compare two entities side-by-side. Use to spot differences in columns, tags, or other fields when validating refactors or migrations."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn diff_entities(&self, params: Parameters<DiffEntitiesParams>) -> ToolCallResponse {
-        self.handle_async("diff_entities", None, |searcher| async move {
-            searcher.diff_entities(&params.0).await
-        })
+    async fn diff_entities(
+        &self,
+        params: Parameters<Scoped<DiffEntitiesParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "diff_entities",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.diff_entities(&params.0).await },
+        )
         .await
     }
 
@@ -1008,10 +1106,14 @@ impl DbtNovaServer {
         description = "Quick blast-radius estimate. Returns downstream count and an impact score to gauge risk before making changes. Add column to scope the estimate and include metadata/test/recipe reference counts for rename planning."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_impact(&self, params: Parameters<GetImpactParams>) -> ToolCallResponse {
-        self.handle_async("get_impact", None, |searcher| async move {
-            searcher.get_impact(&params.0).await
-        })
+    async fn get_impact(&self, params: Parameters<Scoped<GetImpactParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_impact",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_impact(&params.0).await },
+        )
         .await
     }
 
@@ -1021,10 +1123,17 @@ impl DbtNovaServer {
         description = "Integrity check for the project DAG. Detects cycles and orphaned nodes. Run after adding or modifying dependencies."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn validate_dag(&self, params: Parameters<ValidateDagParams>) -> ToolCallResponse {
-        self.handle_async("validate_dag", None, |searcher| async move {
-            searcher.validate_dag(&params.0).await
-        })
+    async fn validate_dag(
+        &self,
+        params: Parameters<Scoped<ValidateDagParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "validate_dag",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.validate_dag(&params.0).await },
+        )
         .await
     }
 
@@ -1038,7 +1147,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<ValidateNovaMetaParams>,
     ) -> ToolCallResponse {
-        self.handle_async("validate_nova_meta", None, |_searcher| async move {
+        self.handle_async("validate_nova_meta", None, None, |_searcher| async move {
             build_nova_meta_tool_response(&params.0)
         })
         .await
@@ -1054,7 +1163,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<ValidateEvalSuiteParams>,
     ) -> ToolCallResponse {
-        self.handle_async("validate_eval_suite", None, |_searcher| async move {
+        self.handle_async("validate_eval_suite", None, None, |_searcher| async move {
             build_eval_validate_tool_response(&params.0)
         })
         .await
@@ -1067,7 +1176,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn get_eval_gate(&self, params: Parameters<GetEvalGateParams>) -> ToolCallResponse {
-        self.handle_async("get_eval_gate", None, |_searcher| async move {
+        self.handle_async("get_eval_gate", None, None, |_searcher| async move {
             build_eval_gate_tool_response(&params.0)
         })
         .await
@@ -1080,7 +1189,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn get_eval_history(&self, params: Parameters<GetEvalHistoryParams>) -> ToolCallResponse {
-        self.handle_async("get_eval_history", None, |_searcher| async move {
+        self.handle_async("get_eval_history", None, None, |_searcher| async move {
             build_eval_history_tool_response(&params.0)
         })
         .await
@@ -1096,7 +1205,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<CompareEvalRunsParams>,
     ) -> ToolCallResponse {
-        self.handle_async("compare_eval_runs", None, |_searcher| async move {
+        self.handle_async("compare_eval_runs", None, None, |_searcher| async move {
             build_eval_compare_tool_response(&params.0)
         })
         .await
@@ -1109,7 +1218,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn run_eval(&self, params: Parameters<RunEvalParams>) -> ToolCallResponse {
-        self.handle_async("run_eval", None, |searcher| async move {
+        self.handle_async("run_eval", None, None, |searcher| async move {
             build_eval_run_tool_response(&searcher, &params.0).await
         })
         .await
@@ -1122,7 +1231,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn init_eval_suite(&self, params: Parameters<InitEvalSuiteParams>) -> ToolCallResponse {
-        self.handle_async("init_eval_suite", None, |_searcher| async move {
+        self.handle_async("init_eval_suite", None, None, |_searcher| async move {
             build_eval_init_tool_response(&params.0)
         })
         .await
@@ -1135,7 +1244,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn run_agent_eval(&self, params: Parameters<RunAgentEvalParams>) -> ToolCallResponse {
-        self.handle_async("run_agent_eval", None, |_searcher| async move {
+        self.handle_async("run_agent_eval", None, None, |_searcher| async move {
             build_agent_eval_tool_response(&params.0).await
         })
         .await
@@ -1148,7 +1257,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn inspect_tool_trace(&self, params: Parameters<TraceInspectParams>) -> ToolCallResponse {
-        self.handle_async("inspect_tool_trace", None, |_searcher| async move {
+        self.handle_async("inspect_tool_trace", None, None, |_searcher| async move {
             build_trace_inspect_tool_response(&params.0)
         })
         .await
@@ -1164,7 +1273,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<TraceSummarizeParams>,
     ) -> ToolCallResponse {
-        self.handle_async("summarize_tool_trace", None, |_searcher| async move {
+        self.handle_async("summarize_tool_trace", None, None, |_searcher| async move {
             build_trace_summarize_tool_response(&params.0)
         })
         .await
@@ -1177,7 +1286,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn redact_tool_trace(&self, params: Parameters<TraceRedactParams>) -> ToolCallResponse {
-        self.handle_async("redact_tool_trace", None, |_searcher| async move {
+        self.handle_async("redact_tool_trace", None, None, |_searcher| async move {
             build_trace_redact_tool_response(&params.0)
         })
         .await
@@ -1190,7 +1299,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn replay_tool_trace(&self, params: Parameters<TraceReplayParams>) -> ToolCallResponse {
-        self.handle_async("replay_tool_trace", None, |searcher| async move {
+        self.handle_async("replay_tool_trace", None, None, |searcher| async move {
             build_trace_replay_tool_response(&searcher, &params.0).await
         })
         .await
@@ -1202,10 +1311,14 @@ impl DbtNovaServer {
         description = "Project overview. Returns manifest metadata (dbt version, project name, invocation info) plus entity counts by type."
     )]
     #[instrument(level = "info", skip(self))]
-    async fn show_metadata(&self) -> ToolCallResponse {
-        self.handle_async("show_metadata", None, |searcher| async move {
-            searcher.show_metadata().await
-        })
+    async fn show_metadata(&self, params: Parameters<ManifestSelectorParams>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "show_metadata",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.show_metadata().await },
+        )
         .await
     }
 
@@ -1339,7 +1452,11 @@ impl DbtNovaServer {
         description = "Reload the current manifest source and rebuild indexes in the background. Source, refresh, or storage changes require DBT_NOVA_MCP_ENABLE_MANIFEST_RELOAD=1."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn reload_manifest(&self, params: Parameters<ReloadManifestParams>) -> ToolCallResponse {
+    async fn reload_manifest(
+        &self,
+        params: Parameters<Scoped<ReloadManifestParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         let start = Instant::now();
         let mut success = false;
         let reload_params = params.0;
@@ -1348,7 +1465,11 @@ impl DbtNovaServer {
         } else if let Err(err) = self.reject_deploy_controlled_source_change(&reload_params) {
             Self::error_response(&err)
         } else {
-            match self.scopes.handle_for_surface(&self.surface, None).await {
+            match self
+                .scopes
+                .handle_for_surface(&self.surface, manifest_id.as_deref())
+                .await
+            {
                 Ok(handle) => match handle.reload(&reload_params).await {
                     Ok(payload) => match serde_json::to_value(SuccessResponse::new(payload, 1)) {
                         Ok(response) => {
@@ -1400,10 +1521,17 @@ impl DbtNovaServer {
         description = "Warm vector/sparse/reranker semantic caches for the current manifest source. Disabled unless DBT_NOVA_MCP_ENABLE_MANIFEST_WARM=1 is set; read-only storage is rejected."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn warm_manifest(&self, params: Parameters<WarmManifestParams>) -> ToolCallResponse {
-        self.handle_async("warm_manifest", None, |searcher| async move {
-            build_manifest_warm_tool_response(&searcher, &params.0).await
-        })
+    async fn warm_manifest(
+        &self,
+        params: Parameters<Scoped<WarmManifestParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "warm_manifest",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { build_manifest_warm_tool_response(&searcher, &params.0).await },
+        )
         .await
     }
 
@@ -1414,7 +1542,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn show_config(&self, params: Parameters<ConfigShowParams>) -> ToolCallResponse {
-        self.handle_async("show_config", None, |searcher| async move {
+        self.handle_async("show_config", None, None, |searcher| async move {
             build_config_show_tool_response(searcher.config(), &params.0)
         })
         .await
@@ -1427,7 +1555,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn validate_config(&self, params: Parameters<ConfigValidateParams>) -> ToolCallResponse {
-        self.handle_async("validate_config", None, |searcher| async move {
+        self.handle_async("validate_config", None, None, |searcher| async move {
             build_config_validate_tool_response(searcher.config(), &params.0)
         })
         .await
@@ -1440,7 +1568,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn inspect_storage(&self, params: Parameters<StorageInspectParams>) -> ToolCallResponse {
-        self.handle_async("inspect_storage", None, |searcher| async move {
+        self.handle_async("inspect_storage", None, None, |searcher| async move {
             build_storage_inspect_tool_response(searcher.config(), &params.0)
         })
         .await
@@ -1453,7 +1581,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn prune_storage(&self, params: Parameters<StoragePruneParams>) -> ToolCallResponse {
-        self.handle_async("prune_storage", None, |searcher| async move {
+        self.handle_async("prune_storage", None, None, |searcher| async move {
             build_storage_prune_tool_response(searcher.config(), &params.0)
         })
         .await
@@ -1466,7 +1594,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn cleanup_storage(&self, params: Parameters<StorageCleanupParams>) -> ToolCallResponse {
-        self.handle_async("cleanup_storage", None, |searcher| async move {
+        self.handle_async("cleanup_storage", None, None, |searcher| async move {
             build_storage_cleanup_tool_response(searcher.config(), &params.0)
         })
         .await
@@ -1478,10 +1606,14 @@ impl DbtNovaServer {
         description = "Tag inventory. Lists all tags with counts so you can filter or audit by tag."
     )]
     #[instrument(level = "info", skip(self))]
-    async fn list_tags(&self) -> ToolCallResponse {
-        self.handle_async("list_tags", None, |searcher| async move {
-            searcher.list_tags().await
-        })
+    async fn list_tags(&self, params: Parameters<ManifestSelectorParams>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "list_tags",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.list_tags().await },
+        )
         .await
     }
 
@@ -1491,10 +1623,14 @@ impl DbtNovaServer {
         description = "Package inventory. Lists all packages with counts to help scope ownership or prioritize review."
     )]
     #[instrument(level = "info", skip(self))]
-    async fn list_packages(&self) -> ToolCallResponse {
-        self.handle_async("list_packages", None, |searcher| async move {
-            searcher.list_packages().await
-        })
+    async fn list_packages(&self, params: Parameters<ManifestSelectorParams>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "list_packages",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.list_packages().await },
+        )
         .await
     }
 
@@ -1504,10 +1640,14 @@ impl DbtNovaServer {
         description = "Storage inventory. Lists database.schema combinations with counts to help locate physical relations."
     )]
     #[instrument(level = "info", skip(self))]
-    async fn list_databases(&self) -> ToolCallResponse {
-        self.handle_async("list_databases", None, |searcher| async move {
-            searcher.list_databases().await
-        })
+    async fn list_databases(&self, params: Parameters<ManifestSelectorParams>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "list_databases",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.list_databases().await },
+        )
         .await
     }
 
@@ -1519,11 +1659,15 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_column_lineage(
         &self,
-        params: Parameters<GetColumnLineageParams>,
+        params: Parameters<Scoped<GetColumnLineageParams>>,
     ) -> ToolCallResponse {
-        self.handle_async("get_column_lineage", None, |searcher| async move {
-            searcher.get_column_lineage(&params.0).await
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_column_lineage",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_column_lineage(&params.0).await },
+        )
         .await
     }
 
@@ -1535,11 +1679,15 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_test_coverage(
         &self,
-        params: Parameters<GetTestCoverageParams>,
+        params: Parameters<Scoped<GetTestCoverageParams>>,
     ) -> ToolCallResponse {
-        self.handle_async("get_test_coverage", None, |searcher| async move {
-            searcher.get_test_coverage(&params.0).await
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_test_coverage",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_test_coverage(&params.0).await },
+        )
         .await
     }
 
@@ -1551,17 +1699,23 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_metadata_score(
         &self,
-        params: Parameters<GetMetadataScoreParams>,
+        params: Parameters<Scoped<GetMetadataScoreParams>>,
     ) -> ToolCallResponse {
-        self.handle_async_paged("get_metadata_score", None, |searcher| async move {
-            let mut params = params.0;
-            let pagination =
-                apply_mcp_metadata_score_pagination_defaults(&mut params, searcher.config());
-            searcher
-                .get_metadata_score(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async_paged(
+            "get_metadata_score",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                let pagination =
+                    apply_mcp_metadata_score_pagination_defaults(&mut params, searcher.config());
+                searcher
+                    .get_metadata_score(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -1573,9 +1727,10 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_metadata_audit(
         &self,
-        params: Parameters<GetMetadataAuditParams>,
+        params: Parameters<Scoped<GetMetadataAuditParams>>,
     ) -> ToolCallResponse {
-        self.handle_async("get_metadata_audit", None, |searcher| async move {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async("get_metadata_audit", None, manifest_id.as_deref(), |searcher| async move {
             build_metadata_audit_tool_response(&searcher, &params.0).await
         })
         .await
@@ -1589,9 +1744,10 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_agent_readiness(
         &self,
-        params: Parameters<GetAgentReadinessParams>,
+        params: Parameters<Scoped<GetAgentReadinessParams>>,
     ) -> ToolCallResponse {
-        self.handle_async("get_agent_readiness", None, |searcher| async move {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async("get_agent_readiness", None, manifest_id.as_deref(), |searcher| async move {
             build_agent_readiness_tool_response(&searcher, &params.0).await
         })
         .await
@@ -1603,12 +1759,21 @@ impl DbtNovaServer {
         description = "Bulk fetch. Retrieve multiple entities by unique_id in one call to reduce round trips. Returns found entities and not_found ids."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn batch_get_entities(&self, params: Parameters<BatchGetParams>) -> ToolCallResponse {
-        self.handle_async("batch_get_entities", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
-            searcher.batch_get_entities(&params).await
-        })
+    async fn batch_get_entities(
+        &self,
+        params: Parameters<Scoped<BatchGetParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "batch_get_entities",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
+                searcher.batch_get_entities(&params).await
+            },
+        )
         .await
     }
 
@@ -1618,17 +1783,23 @@ impl DbtNovaServer {
         description = "Path-based lookup. Use glob patterns to find entities by file path (e.g., models/staging/**, models/*.sql). Useful when you know where code lives."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn find_by_path(&self, params: Parameters<FindByPathParams>) -> ToolCallResponse {
-        self.handle_async_paged("find_by_path", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .find_by_path(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+    async fn find_by_path(&self, params: Parameters<Scoped<FindByPathParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async_paged(
+            "find_by_path",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_entity_detail_default(&mut params.detail, searcher.config());
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .find_by_path(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -1638,16 +1809,25 @@ impl DbtNovaServer {
         description = "Discover reusable analysis recipes. Use `topic` or `query` to narrow results; return query names for deterministic execution planning."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn search_recipes(&self, params: Parameters<SearchRecipesParams>) -> ToolCallResponse {
-        self.handle_async_paged("search_recipes", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .search_recipes(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+    async fn search_recipes(
+        &self,
+        params: Parameters<Scoped<SearchRecipesParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async_paged(
+            "search_recipes",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .search_recipes(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -1657,10 +1837,14 @@ impl DbtNovaServer {
         description = "Load a recipe by id (directory path). Returns query files and metadata so agents can provide deterministic analysis flows."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_recipe(&self, params: Parameters<GetRecipeParams>) -> ToolCallResponse {
-        self.handle_async("get_recipe", None, |searcher| async move {
-            searcher.get_recipe(&params.0).await
-        })
+    async fn get_recipe(&self, params: Parameters<Scoped<GetRecipeParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_recipe",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_recipe(&params.0).await },
+        )
         .await
     }
 
@@ -1670,15 +1854,19 @@ impl DbtNovaServer {
         description = "Execute a recipe's SQL files in deterministic order, reusing `search` and `execute_sql` controls."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn run_recipe(&self, params: Parameters<RunRecipeParams>) -> ToolCallResponse {
+    async fn run_recipe(&self, params: Parameters<Scoped<RunRecipeParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         let permit = match Self::permit_from_result(self.acquire_sql_permit_for_tool().await) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
         };
         let result = self
-            .handle_async("run_recipe", None, |searcher| async move {
-                searcher.run_recipe(&params.0).await
-            })
+            .handle_async(
+                "run_recipe",
+                None,
+                manifest_id.as_deref(),
+                |searcher| async move { searcher.run_recipe(&params.0).await },
+            )
             .await;
         drop(permit);
         result
@@ -1692,17 +1880,23 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn get_undocumented(
         &self,
-        params: Parameters<GetUndocumentedParams>,
+        params: Parameters<Scoped<GetUndocumentedParams>>,
     ) -> ToolCallResponse {
-        self.handle_async_paged("get_undocumented", None, |searcher| async move {
-            let mut params = params.0;
-            apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
-            let pagination = params.pagination;
-            searcher
-                .get_undocumented(&params)
-                .await
-                .map(|value| (value, pagination))
-        })
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async_paged(
+            "get_undocumented",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move {
+                let mut params = params.0;
+                apply_mcp_pagination_defaults(&mut params.pagination, searcher.config());
+                let pagination = params.pagination;
+                searcher
+                    .get_undocumented(&params)
+                    .await
+                    .map(|value| (value, pagination))
+            },
+        )
         .await
     }
 
@@ -1712,10 +1906,14 @@ impl DbtNovaServer {
         description = "Bundle selected lineage, columns, tests, docs, SQL, and summary data for one resolved entity. Use after discovery when several views are needed together; prefer a focused tool when only one view is required."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn get_context(&self, params: Parameters<GetContextParams>) -> ToolCallResponse {
-        self.handle_async("get_context", None, |searcher| async move {
-            searcher.get_context(&params.0).await
-        })
+    async fn get_context(&self, params: Parameters<Scoped<GetContextParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "get_context",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { searcher.get_context(&params.0).await },
+        )
         .await
     }
 
@@ -1725,15 +1923,19 @@ impl DbtNovaServer {
         description = "Run read-only SQL against the configured warehouse provider. Rejects DML/DDL, EXPLAIN ANALYZE, locking reads, and provider system or external-access functions. Supports provider diagnostics with preflight_only=true and optional catalog/schema/relation checks."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn execute_sql(&self, params: Parameters<ExecuteSqlParams>) -> ToolCallResponse {
+    async fn execute_sql(&self, params: Parameters<Scoped<ExecuteSqlParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
         let permit = match Self::permit_from_result(self.acquire_sql_permit_for_tool().await) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
         };
         let result = self
-            .handle_async("execute_sql", None, |searcher| async move {
-                searcher.execute_sql(&params.0).await
-            })
+            .handle_async(
+                "execute_sql",
+                None,
+                manifest_id.as_deref(),
+                |searcher| async move { searcher.execute_sql(&params.0).await },
+            )
             .await;
         drop(permit);
         result

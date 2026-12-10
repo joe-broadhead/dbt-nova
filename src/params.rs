@@ -17,6 +17,100 @@ pub fn default_true() -> bool {
     true
 }
 
+/// Tool arguments plus an optional manifest scope selector.
+///
+/// `manifest_id` is extracted from the JSON arguments before the typed params
+/// are deserialized, so individual parameter structs do not need a selector
+/// field. Deref exposes the inner params to existing tool bodies.
+#[derive(Debug, Clone)]
+pub struct Scoped<T> {
+    pub manifest_id: Option<String>,
+    pub params: T,
+}
+
+impl<T> std::ops::Deref for Scoped<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
+}
+
+impl<T> std::ops::DerefMut for Scoped<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.params
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for Scoped<T> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.params.serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Scoped<T> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = JsonValue::deserialize(deserializer)?;
+        let mut object = value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| serde::de::Error::custom("tool arguments must be a JSON object"))?;
+        let manifest_id = match object.remove("manifest_id") {
+            Some(JsonValue::String(value)) => Some(value),
+            Some(JsonValue::Null) | None => None,
+            Some(_) => {
+                return Err(serde::de::Error::custom("manifest_id must be a string"));
+            }
+        };
+        let params =
+            serde_json::from_value(JsonValue::Object(object)).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            manifest_id,
+            params,
+        })
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Scoped<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!("Scoped{}", T::schema_name()))
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = T::json_schema(generator);
+        if let Some(object) = schema.as_object_mut() {
+            let properties = object
+                .entry("properties".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(properties) = properties.as_object_mut() {
+                properties.insert(
+                    "manifest_id".to_string(),
+                    serde_json::json!({
+                        "type": ["string", "null"],
+                        "description": "Manifest scope id. Omit to use the surface default. Must be allowed by the surface."
+                    }),
+                );
+            }
+        }
+        schema
+    }
+}
+
+/// Parameters for manifest-backed tools that take no other arguments.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct ManifestSelectorParams {
+    /// Manifest scope id. Omit to use the surface default.
+    pub manifest_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema, Clone, Copy, Default)]
 #[serde(deny_unknown_fields)]
 #[serde(default)]
@@ -1212,5 +1306,40 @@ mod tests {
         assert_eq!(params.resource_types, vec!["model"]);
         assert_eq!(params.changed_files, vec!["models/marts/orders.sql"]);
         assert_eq!(params.entity_ids, vec!["model.pkg.orders"]);
+    }
+}
+
+#[cfg(test)]
+mod scoped_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_deserializes_manifest_id_without_leaking_it_to_params() {
+        let scoped: Scoped<SearchParams> = serde_json::from_value(json!({
+            "manifest_id": "analytics_prod",
+            "query": "orders"
+        }))
+        .expect("scoped params");
+        assert_eq!(scoped.manifest_id.as_deref(), Some("analytics_prod"));
+        assert_eq!(scoped.params.query, "orders");
+    }
+
+    #[test]
+    fn scoped_rejects_non_string_manifest_id() {
+        let error = serde_json::from_value::<Scoped<SearchParams>>(json!({
+            "manifest_id": 42,
+            "query": "orders"
+        }))
+        .expect_err("non-string selector must fail");
+        assert!(error.to_string().contains("manifest_id must be a string"));
+    }
+
+    #[test]
+    fn scoped_schema_preserves_inner_properties_and_adds_selector() {
+        let schema = schemars::schema_for!(Scoped<SearchParams>);
+        let value = serde_json::to_value(&schema).expect("schema JSON");
+        assert!(value["properties"]["query"].is_object());
+        assert!(value["properties"]["manifest_id"].is_object());
     }
 }

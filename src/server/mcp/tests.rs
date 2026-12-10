@@ -8,6 +8,13 @@ use super::*;
 use crate::tests::common::fixture_manifest_path_string;
 use crate::tools::catalog::MCP_TOOL_NAMES;
 
+fn scoped<T>(params: T) -> Parameters<Scoped<T>> {
+    Parameters(Scoped {
+        manifest_id: None,
+        params,
+    })
+}
+
 fn test_config(storage_root: &Path) -> crate::config::DbtNovaConfig {
     let mut config = crate::config::DbtNovaConfig {
         manifest_path: fixture_manifest_path_string(),
@@ -747,6 +754,30 @@ fn mcp_tool_catalog_matches_registered_router_names() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_manifest_id_rejects_unknown_scope() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let server = spawn_ready_server(temp_dir.path()).await;
+
+    let response = server
+        .search(Parameters(Scoped {
+            manifest_id: Some("missing".to_string()),
+            params: SearchParams {
+                query: "orders".to_string(),
+                ..Default::default()
+            },
+        }))
+        .await;
+    let error = response.expect_err("unknown manifest scope must fail");
+    assert!(
+        error.contains("not allowed on surface")
+            || error.contains("manifest_not_allowed_for_surface")
+            || error.contains("not configured")
+            || error.contains("manifest_not_found"),
+        "unexpected scope error: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_reports_ready_status_and_metrics_payload() {
     let temp_dir = TempDir::new().expect("temp dir");
     let server = spawn_ready_server(temp_dir.path()).await;
@@ -845,10 +876,14 @@ async fn search_and_list_tags_record_metrics() {
         persona: Some("analyst".to_string()),
         ..SearchParams::default()
     };
-    let search_response = tool_response_json(server.search(Parameters(search_params)).await);
+    let search_response = tool_response_json(server.search(scoped(search_params)).await);
     assert_eq!(search_response["success"], serde_json::json!(true));
 
-    let list_tags_response = tool_response_json(server.list_tags().await);
+    let list_tags_response = tool_response_json(
+        server
+            .list_tags(Parameters(ManifestSelectorParams::default()))
+            .await,
+    );
     assert_eq!(list_tags_response["success"], serde_json::json!(true));
 
     let health_payload = tool_response_json(server.health().await);
@@ -880,7 +915,7 @@ async fn metadata_score_project_scope_applies_mcp_pagination_defaults() {
 
     let response = tool_response_json(
         server
-            .get_metadata_score(Parameters(GetMetadataScoreParams {
+            .get_metadata_score(scoped(GetMetadataScoreParams {
                 scope: Some("project".to_string()),
                 include_breakdown: false,
                 include_recommendations: false,
@@ -914,7 +949,7 @@ async fn agent_readiness_returns_report_contract() {
 
     let response = tool_response_json(
         server
-            .get_agent_readiness(Parameters(GetAgentReadinessParams {
+            .get_agent_readiness(scoped(GetAgentReadinessParams {
                 personas_json: Some(r#"["engineer"]"#.to_string()),
                 eval_gate_json: Some(
                     r#"{"allowed":true,"blocked":false,"message":"gate passed"}"#.to_string(),
@@ -955,7 +990,7 @@ async fn metadata_audit_returns_gate_data() {
 
     let response = tool_response_json(
         server
-            .get_metadata_audit(Parameters(GetMetadataAuditParams {
+            .get_metadata_audit(scoped(GetMetadataAuditParams {
                 resource_types_json: Some(r#"["model"]"#.to_string()),
                 personas_json: Some(r#"["engineer"]"#.to_string()),
                 thresholds_json: Some(
@@ -1159,7 +1194,7 @@ async fn warm_manifest_rejects_without_mcp_opt_in() {
 
     let response = tool_response_json(
         server
-            .warm_manifest(Parameters(WarmManifestParams {
+            .warm_manifest(scoped(WarmManifestParams {
                 vector: true,
                 ..WarmManifestParams::default()
             }))
@@ -1195,7 +1230,7 @@ async fn reload_manifest_rejects_source_changes_without_mcp_opt_in() {
 
     let response = tool_response_json(
         server
-            .reload_manifest(Parameters(ReloadManifestParams {
+            .reload_manifest(scoped(ReloadManifestParams {
                 manifest_path: Some(fixture_manifest_path_string()),
                 ..ReloadManifestParams::default()
             }))
@@ -1330,7 +1365,7 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
 
     let response = tool_response_json(
         server
-            .indicator_inventory(Parameters(IndicatorInventoryParams::default()))
+            .indicator_inventory(scoped(IndicatorInventoryParams::default()))
             .await,
     );
     assert_eq!(response["success"], serde_json::json!(false));

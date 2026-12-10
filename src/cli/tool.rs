@@ -293,11 +293,18 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     if tool_entry.name == "reload_manifest" {
         return run_reload_manifest_tool_call(args, started).await;
     }
-    let params = resolve_params_value(args)
+    let mut params = resolve_params_value(args)
+        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let explicit_manifest_id = extract_manifest_id(&mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
-    let config = build_manifest_load_config(&manifest_load_args_from_tool_args(args))
+    let mut config = build_manifest_load_config(&manifest_load_args_from_tool_args(args))
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    if let Some(manifest_id) = explicit_manifest_id {
+        config = crate::deploy::select_deploy_scope(&config, &manifest_id).map_err(|error| {
+            render_or_propagate_error(args, error, started.elapsed().as_millis())
+        })?;
+    }
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
@@ -353,14 +360,21 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
 }
 
 async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) -> DispatchResult {
-    let params = resolve_params_value(args)
+    let mut params = resolve_params_value(args)
+        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let explicit_manifest_id = extract_manifest_id(&mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
     let reload_params: ReloadManifestParams = decode_tool_params("reload_manifest", params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let reload_args = build_reload_args_from_tool_call(args, &reload_params);
-    let config = build_manifest_reload_config(&reload_args)
+    let mut config = build_manifest_reload_config(&reload_args)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    if let Some(manifest_id) = explicit_manifest_id {
+        config = crate::deploy::select_deploy_scope(&config, &manifest_id).map_err(|error| {
+            render_or_propagate_error(args, error, started.elapsed().as_millis())
+        })?;
+    }
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
@@ -528,6 +542,19 @@ fn manifest_load_args_from_tool_args(args: &ToolCallArgs) -> ManifestLoadArgs {
         cleanup_storage_on_start: args.cleanup_storage_on_start,
         read_only: args.read_only,
         json: false,
+    }
+}
+
+fn extract_manifest_id(params: &mut JsonValue) -> Result<Option<String>> {
+    let Some(object) = params.as_object_mut() else {
+        return Ok(None);
+    };
+    match object.remove("manifest_id") {
+        Some(JsonValue::String(value)) => Ok(Some(value)),
+        Some(JsonValue::Null) | None => Ok(None),
+        Some(_) => Err(DbtNovaError::InvalidParams(
+            "manifest_id must be a string".to_string(),
+        )),
     }
 }
 

@@ -80,6 +80,12 @@ catalog and does not bypass safety gates.
 
 > Tip: use `persona` in `search` to tune ranking (`analyst`, `engineer`, `governance`).
 
+Every manifest-backed tool also accepts an optional `manifest_id` argument.
+Omit it to use the surface default. The id must be configured in
+`nova.deploy.yaml` and allowed by the surface; unknown or disallowed ids fail
+with `INVALID_PARAMS` and a `details.reason` of `manifest_not_found`,
+`manifest_not_allowed_for_surface`, or `manifest_load_failed`.
+
 ## Discovery
 
 ### `search`

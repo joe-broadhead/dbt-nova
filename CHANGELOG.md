@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added an optional per-call `manifest_id` selector to every manifest-backed
+  tool, with surface grants and lazy scope loading; unknown or disallowed ids
+  fail with structured `INVALID_PARAMS` details.
+
 - Mounted one hosted MCP endpoint per deployment surface
   (`/mcp/<surface>` plus `/mcp` for the default surface), with isolated MCP
   sessions and per-surface tool profiles.

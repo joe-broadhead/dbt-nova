@@ -223,73 +223,70 @@ async fn build_server_set(
     config: &DbtNovaConfig,
     deploy_plan: Option<crate::deploy::DeployPlan>,
 ) -> Result<ServerSet> {
-    match deploy_plan {
-        Some(plan) => {
-            let default_surface = plan.default_surface.clone();
-            let surfaces_decl = plan.surfaces.clone();
-            let scopes = Arc::new(ScopeManager::from_plan(plan));
-            let mut surfaces = Vec::with_capacity(surfaces_decl.len());
-            for surface in surfaces_decl {
-                let surface = Arc::new(surface);
-                let exposed_tools = surface_tool_names(config, &surface);
-                let server = DbtNovaServer::new_with_scopes(
-                    Arc::clone(&scopes),
-                    Arc::clone(&surface),
-                    &exposed_tools,
+    if let Some(plan) = deploy_plan {
+        let default_surface = plan.default_surface.clone();
+        let surfaces_decl = plan.surfaces.clone();
+        let scopes = Arc::new(ScopeManager::from_plan(plan));
+        let mut surfaces = Vec::with_capacity(surfaces_decl.len());
+        for surface in surfaces_decl {
+            let surface = Arc::new(surface);
+            let exposed_tools = surface_tool_names(config, &surface);
+            let server = DbtNovaServer::new_with_scopes(
+                Arc::clone(&scopes),
+                Arc::clone(&surface),
+                &exposed_tools,
+            );
+            surfaces.push((surface, server));
+        }
+        let default = surfaces
+            .iter()
+            .find(|(surface, _)| surface.name == default_surface)
+            .ok_or_else(|| {
+                DbtNovaError::InvalidParams(format!(
+                    "default surface '{default_surface}' is not present in the deployment plan"
+                ))
+            })?;
+        let probe = scopes.handle_for_surface(&default.0, None).await?;
+        match probe.get().await {
+            Ok(loaded) => {
+                info!(
+                    manifest_id = config.manifest_id,
+                    entity_count = loaded.entity_count(),
+                    "manifest loaded"
                 );
-                surfaces.push((surface, server));
             }
-            let default = surfaces
-                .iter()
-                .find(|(surface, _)| surface.name == default_surface)
-                .ok_or_else(|| {
-                    DbtNovaError::InvalidParams(format!(
-                        "default surface '{default_surface}' is not present in the deployment plan"
-                    ))
-                })?;
-            let probe = scopes.handle_for_surface(&default.0, None).await?;
-            match probe.get().await {
+            Err(err) => {
+                error!(error = %err, "manifest load failed");
+            }
+        }
+        Ok(ServerSet {
+            default_server: default.1.clone(),
+            surfaces,
+            default_surface,
+            probe,
+        })
+    } else {
+        let exposed_tools = config.resolved_mcp_tool_names();
+        let probe = ManifestSearchHandle::spawn(config.clone());
+        let ready_handle = probe.clone();
+        tokio::spawn(async move {
+            match ready_handle.wait_ready().await {
                 Ok(loaded) => {
-                    info!(
-                        manifest_id = config.manifest_id,
-                        entity_count = loaded.entity_count(),
-                        "manifest loaded"
-                    );
+                    info!(entity_count = loaded.entity_count(), "manifest loaded");
                 }
                 Err(err) => {
                     error!(error = %err, "manifest load failed");
                 }
             }
-            Ok(ServerSet {
-                default_server: default.1.clone(),
-                surfaces,
-                default_surface,
-                probe,
-            })
-        }
-        None => {
-            let exposed_tools = config.resolved_mcp_tool_names();
-            let probe = ManifestSearchHandle::spawn(config.clone());
-            let ready_handle = probe.clone();
-            tokio::spawn(async move {
-                match ready_handle.wait_ready().await {
-                    Ok(loaded) => {
-                        info!(entity_count = loaded.entity_count(), "manifest loaded");
-                    }
-                    Err(err) => {
-                        error!(error = %err, "manifest load failed");
-                    }
-                }
-            });
-            let surface = Arc::new(crate::deploy::SurfacePolicy::legacy());
-            let server = DbtNovaServer::new_with_exposed_tools(probe.clone(), &exposed_tools);
-            Ok(ServerSet {
-                surfaces: vec![(surface, server.clone())],
-                default_surface: "local".to_string(),
-                default_server: server,
-                probe,
-            })
-        }
+        });
+        let surface = Arc::new(crate::deploy::SurfacePolicy::legacy());
+        let server = DbtNovaServer::new_with_exposed_tools(probe.clone(), &exposed_tools);
+        Ok(ServerSet {
+            surfaces: vec![(surface, server.clone())],
+            default_surface: "local".to_string(),
+            default_server: server,
+            probe,
+        })
     }
 }
 
@@ -300,7 +297,7 @@ fn surface_tool_names(
     match &surface.tool_profile {
         Some(profile) => {
             let mut scoped = config.clone();
-            scoped.tool_profile = profile.clone();
+            scoped.tool_profile.clone_from(profile);
             scoped.resolved_mcp_tool_names()
         }
         None => config.resolved_mcp_tool_names(),
