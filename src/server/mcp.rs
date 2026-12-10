@@ -1387,22 +1387,24 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self))]
     async fn health(&self) -> ToolCallResponse {
-        let (mut payload, searcher) =
-            match self.scopes.preload_for_surface(&self.surface, None).await {
-                Ok(handle) => {
-                    let payload = build_manifest_health_payload(&handle).await.payload;
-                    let searcher = handle.get().await.ok();
-                    (payload, searcher)
-                }
-                Err(error) => (
-                    serde_json::json!({
-                        "status": "failed",
-                        "error": error.to_string(),
-                        "ready_for_traffic": false,
-                    }),
-                    None,
-                ),
-            };
+        let default_id = &self.surface.default_manifest_id;
+        let views = self.scopes.views().await;
+        let view = views.iter().find(|view| &view.manifest_id == default_id);
+        let (mut payload, searcher) = match self.scopes.existing_handle(default_id).await {
+            Some(handle) => {
+                let payload = build_manifest_health_payload(&handle).await.payload;
+                let searcher = handle.get().await.ok();
+                (payload, searcher)
+            }
+            None => (
+                serde_json::json!({
+                    "status": view.map_or("unavailable", |view| view.status),
+                    "manifest_id": default_id,
+                    "ready_for_traffic": false,
+                }),
+                None,
+            ),
+        };
         if let Some(base) = payload.as_object_mut() {
             if let Some(searcher) = searcher.as_ref() {
                 let concurrency = self.search_concurrency.get_or_init(|| {

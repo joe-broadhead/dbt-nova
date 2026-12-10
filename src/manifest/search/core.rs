@@ -749,6 +749,12 @@ impl ManifestSearchHandle {
         self.shutdown.cancel();
     }
 
+    /// Whether two handles own the same manifest state.
+    #[must_use]
+    pub fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Whether the background refresh loop has been cancelled.
     #[cfg(test)]
     #[must_use]

@@ -50,7 +50,8 @@ struct HttpServerSettings {
 
 #[derive(Clone)]
 struct HostedProbeState {
-    searcher: ManifestSearchHandle,
+    scopes: Arc<ScopeManager>,
+    surface: Arc<crate::deploy::SurfacePolicy>,
     metrics: Arc<ToolMetricsStore>,
     metrics_enabled: bool,
 }
@@ -160,7 +161,8 @@ struct ServerSet {
     surfaces: Vec<(Arc<crate::deploy::SurfacePolicy>, DbtNovaServer)>,
     default_surface: String,
     default_server: DbtNovaServer,
-    probe: ManifestSearchHandle,
+    scopes: Arc<ScopeManager>,
+    default_surface_policy: Arc<crate::deploy::SurfacePolicy>,
 }
 
 async fn start_with_config_and_shutdown(
@@ -263,11 +265,13 @@ async fn build_server_set(
                 }
             }
         });
+        let default_surface_policy = Arc::clone(&default.0);
         Ok(ServerSet {
             default_server: default.1.clone(),
             surfaces,
             default_surface,
-            probe,
+            scopes,
+            default_surface_policy,
         })
     } else {
         let exposed_tools = config.resolved_mcp_tool_names();
@@ -285,11 +289,13 @@ async fn build_server_set(
         });
         let surface = Arc::new(crate::deploy::SurfacePolicy::legacy());
         let server = DbtNovaServer::new_with_exposed_tools(probe.clone(), &exposed_tools);
+        let scopes = Arc::new(ScopeManager::legacy(probe));
         Ok(ServerSet {
-            surfaces: vec![(surface, server.clone())],
+            surfaces: vec![(Arc::clone(&surface), server.clone())],
             default_surface: "local".to_string(),
             default_server: server,
-            probe,
+            scopes,
+            default_surface_policy: surface,
         })
     }
 }
@@ -376,7 +382,8 @@ async fn serve_streamable_http(
         surfaces,
         default_surface,
         default_server,
-        probe,
+        scopes,
+        default_surface_policy,
     } = server_set;
 
     let mut transport_config = StreamableHttpServerConfig::default();
@@ -405,7 +412,8 @@ async fn serve_streamable_http(
         .route("/readyz", get(http_readiness))
         .route("/metrics", get(http_metrics))
         .with_state(HostedProbeState {
-            searcher: probe,
+            scopes,
+            surface: default_surface_policy,
             metrics,
             metrics_enabled: settings.metrics_enabled,
         });
@@ -491,7 +499,17 @@ async fn http_liveness() -> (StatusCode, Json<serde_json::Value>) {
 async fn http_readiness(
     State(state): State<HostedProbeState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let snapshot = build_manifest_health_payload(&state.searcher).await;
+    let snapshot = match state.scopes.preload_for_surface(&state.surface, None).await {
+        Ok(handle) => build_manifest_health_payload(&handle).await,
+        Err(error) => crate::server::health::ManifestHealthPayload {
+            ready_for_traffic: false,
+            payload: serde_json::json!({
+                "status": "failed",
+                "error": error.to_string(),
+                "ready_for_traffic": false,
+            }),
+        },
+    };
     let status = if snapshot.ready_for_traffic {
         StatusCode::OK
     } else {
@@ -509,8 +527,15 @@ async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
         )
             .into_response();
     }
-    let snapshot = build_manifest_health_payload(&state.searcher).await;
-    let body = state.metrics.prometheus_text(snapshot.ready_for_traffic);
+    let ready = match state.scopes.preload_for_surface(&state.surface, None).await {
+        Ok(handle) => {
+            build_manifest_health_payload(&handle)
+                .await
+                .ready_for_traffic
+        }
+        Err(_) => false,
+    };
+    let body = state.metrics.prometheus_text(ready);
     (
         StatusCode::OK,
         [(

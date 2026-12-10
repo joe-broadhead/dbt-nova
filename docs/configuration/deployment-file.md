@@ -142,6 +142,10 @@ source in the deployment file instead.
   not implemented yet.
 - `reload_manifest` cannot repoint a deployment-controlled scope. Change
   `DBT_NOVA_MANIFEST_ID` and restart to serve a different scope.
+- `show_config`, `validate_config`, `inspect_storage`, `prune_storage`, and
+  `cleanup_storage` are process-level admin tools. They do not accept a
+  `manifest_id` selector. Expose them only on an `all`-scopes surface and keep
+  `DBT_NOVA_MCP_ENABLE_STORAGE_ADMIN` off for normal agent endpoints.
 - Nova does not route a query to another scope's provider. Warehouse
   credentials are process-level in v1, so those credentials may still permit
   reads across tables; warehouse ACLs remain authoritative.

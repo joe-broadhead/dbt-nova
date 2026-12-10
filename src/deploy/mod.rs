@@ -100,6 +100,12 @@ impl SurfacePolicy {
 pub fn load_deploy_plan(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
     let deploy_file = config.deploy_file.trim();
     if deploy_file.is_empty() {
+        let id = config.manifest_id.trim();
+        if !id.is_empty() && id != "default" {
+            return Err(DbtNovaError::InvalidParams(format!(
+                "manifest_id '{id}' requires DBT_NOVA_DEPLOY_FILE"
+            )));
+        }
         return Ok(None);
     }
     if config.manifest_path_explicit || !config.manifest_uri.trim().is_empty() {
@@ -143,12 +149,6 @@ pub fn load_deploy_plan(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
 /// Same as [`load_deploy_plan`], plus a missing active scope.
 pub fn resolve_deploy_config(config: DbtNovaConfig) -> Result<DbtNovaConfig> {
     let Some(plan) = load_deploy_plan(&config)? else {
-        let id = config.manifest_id.trim();
-        if !id.is_empty() && id != "default" {
-            return Err(DbtNovaError::InvalidParams(format!(
-                "manifest_id '{id}' requires DBT_NOVA_DEPLOY_FILE"
-            )));
-        }
         return Ok(config);
     };
     let active = plan.scopes.get(&plan.default_scope).ok_or_else(|| {

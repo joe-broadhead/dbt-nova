@@ -307,18 +307,24 @@ impl ScopeManager {
             Ok(_) => {
                 state.loading.lock().await.remove(manifest_id);
                 state.failed.write().await.remove(manifest_id);
-                state.resident.write().await.insert(
+                let previous = state.resident.write().await.insert(
                     manifest_id.to_string(),
                     Resident {
                         handle: handle.clone(),
                         last_used: Instant::now(),
                     },
                 );
+                if let Some(previous) = previous
+                    && !previous.handle.same_handle(&handle)
+                {
+                    previous.handle.shutdown();
+                }
                 self.evict_over_capacity(state, manifest_id).await;
                 Ok(handle)
             }
             Err(error) => {
                 state.loading.lock().await.remove(manifest_id);
+                handle.shutdown();
                 let raw_source = state
                     .scopes
                     .get(manifest_id)
@@ -368,12 +374,24 @@ impl ScopeManager {
                 if let Some(handle) = self.touch_resident(state, requested).await {
                     return Ok(handle);
                 }
-                let mut loading = state.loading.lock().await;
-                if let Some(handle) = loading.get(requested) {
-                    return Ok(handle.clone());
+                if let Some(message) = self.cached_failure(state, requested).await {
+                    return Err(manifest_load_failed(requested, &message));
+                }
+                let load_lock = self.load_lock(state, requested).await;
+                let guard = load_lock.lock().await;
+                if let Some(handle) = self.loading_handle(state, requested).await {
+                    return Ok(handle);
+                }
+                if let Some(message) = self.cached_failure(state, requested).await {
+                    return Err(manifest_load_failed(requested, &message));
                 }
                 let handle = ManifestSearchHandle::spawn(scope.config.clone());
-                loading.insert(requested.to_string(), handle.clone());
+                state
+                    .loading
+                    .lock()
+                    .await
+                    .insert(requested.to_string(), handle.clone());
+                drop(guard);
                 let manager = Arc::clone(self);
                 let requested = requested.to_string();
                 let completion = handle.clone();
@@ -381,6 +399,19 @@ impl ScopeManager {
                     let _ = manager.complete_load(&requested, completion).await;
                 });
                 Ok(handle)
+            }
+        }
+    }
+
+    /// Return the resident or loading handle without starting a load.
+    pub async fn existing_handle(&self, manifest_id: &str) -> Option<ManifestSearchHandle> {
+        match &self.backend {
+            Backend::Legacy(handle) => (manifest_id == LEGACY_MANIFEST_ID).then(|| handle.clone()),
+            Backend::Registry(state) => {
+                if let Some(entry) = state.resident.read().await.get(manifest_id) {
+                    return Some(entry.handle.clone());
+                }
+                state.loading.lock().await.get(manifest_id).cloned()
             }
         }
     }
@@ -850,6 +881,75 @@ mod tests {
                     .unwrap()
                     .status,
                 "resident"
+            );
+        });
+    }
+
+    #[test]
+    fn existing_handle_does_not_start_a_load() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let manifest = manifest.to_string_lossy().to_string();
+
+        let mut dev = scope_plan("dev", &manifest, "dev");
+        dev.config.storage_dir = temp
+            .path()
+            .join("dev-storage")
+            .to_string_lossy()
+            .to_string();
+        dev.config.manifest_refresh_secs = 0;
+        dev.config.search.enable_vector_search = false;
+        dev.config.search.enable_sparse_search = false;
+        dev.config.search.enable_reranker = false;
+        let mut prod = scope_plan("prod", &manifest, "prod");
+        prod.config.storage_dir = temp
+            .path()
+            .join("prod-storage")
+            .to_string_lossy()
+            .to_string();
+        prod.config.manifest_refresh_secs = 0;
+        prod.config.search.enable_vector_search = false;
+        prod.config.search.enable_sparse_search = false;
+        prod.config.search.enable_reranker = false;
+
+        let manager = Arc::new(ScopeManager::from_plan(plan_with(vec![dev, prod], 1)));
+        let surface = SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "dev".to_string(),
+            tool_profile: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let dev_handle = manager
+                .preload_for_surface(&surface, Some("dev"))
+                .await
+                .expect("dev preload");
+            dev_handle.wait_ready().await.expect("dev ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let prod_handle = manager
+                .preload_for_surface(&surface, Some("prod"))
+                .await
+                .expect("prod preload");
+            prod_handle.wait_ready().await.expect("prod ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Probe-style lookups must not reload the evicted dev scope.
+            for _ in 0..5 {
+                assert!(manager.existing_handle("dev").await.is_none());
+            }
+            let stats = manager.stats().await;
+            assert_eq!(stats.loading_count, 0);
+            assert_eq!(stats.resident_count, 1);
+            let views = manager.views().await;
+            assert!(
+                views
+                    .iter()
+                    .find(|view| view.manifest_id == "prod")
+                    .unwrap()
+                    .resident
             );
         });
     }
