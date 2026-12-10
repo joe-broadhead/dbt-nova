@@ -51,7 +51,9 @@ use crate::params::{
     TraceRedactParams, TraceReplayParams, TraceSummarizeParams, ValidateDagParams,
     ValidateEvalSuiteParams, ValidateNovaMetaParams, WarmManifestParams,
 };
-use crate::responses::{SuccessResponse, attach_response_api_contract};
+use crate::responses::{
+    ManifestIdentity, SuccessResponse, attach_manifest_identity, attach_response_api_contract,
+};
 use crate::scope::ScopeManager;
 use crate::server::correlation::current_request_id;
 use crate::server::health::build_manifest_health_payload;
@@ -153,6 +155,7 @@ impl DbtNovaServer {
             .unwrap_or_else(|ser_err| Self::serialization_error_response(&ser_err))
     }
 
+    #[cfg(test)]
     fn serialize_budgeted_value(
         value: serde_json::Value,
         config: &DbtNovaConfig,
@@ -160,13 +163,26 @@ impl DbtNovaServer {
         Self::serialize_budgeted_value_with_pagination(value, config, None)
     }
 
+    #[cfg(test)]
     fn serialize_budgeted_value_with_pagination(
         value: serde_json::Value,
         config: &DbtNovaConfig,
         pagination: Option<&PaginationParams>,
     ) -> std::result::Result<String, serde_json::Error> {
+        Self::serialize_budgeted_value_with_identity(value, config, None, pagination)
+    }
+
+    fn serialize_budgeted_value_with_identity(
+        value: serde_json::Value,
+        config: &DbtNovaConfig,
+        identity: Option<&ManifestIdentity>,
+        pagination: Option<&PaginationParams>,
+    ) -> std::result::Result<String, serde_json::Error> {
         let mut value = value;
         attach_response_api_contract(&mut value);
+        if let Some(identity) = identity {
+            attach_manifest_identity(&mut value, identity);
+        }
         let mut budgeted = apply_mcp_response_budget(value, config);
         apply_mcp_next_offset_meta(&mut budgeted, config, pagination);
         serde_json::to_string(&budgeted)
@@ -279,17 +295,21 @@ impl DbtNovaServer {
 
         let config = searcher.config().clone();
         let out = match f(searcher).await {
-            Ok((v, pagination)) => match Self::serialize_budgeted_value_with_pagination(
-                v,
-                &config,
-                pagination.as_ref(),
-            ) {
-                Ok(out) => {
-                    success = true;
-                    out
+            Ok((v, pagination)) => {
+                let identity = ManifestIdentity::from_config(&config, &self.surface.name);
+                match Self::serialize_budgeted_value_with_identity(
+                    v,
+                    &config,
+                    Some(&identity),
+                    pagination.as_ref(),
+                ) {
+                    Ok(out) => {
+                        success = true;
+                        out
+                    }
+                    Err(e) => Self::serialization_error_response(&e),
                 }
-                Err(e) => Self::serialization_error_response(&e),
-            },
+            }
             Err(e) => Self::error_response(&e),
         };
         let duration_ms = elapsed_ms_to_u64(start.elapsed());
@@ -1286,8 +1306,14 @@ impl DbtNovaServer {
             Err(err) => return Err(Self::serialization_error_response(&err)),
         };
         if let Some(searcher) = searcher.as_ref() {
-            return Self::serialize_budgeted_value(response, searcher.config())
-                .map_err(|err| Self::serialization_error_response(&err));
+            let identity = ManifestIdentity::from_config(searcher.config(), &self.surface.name);
+            return Self::serialize_budgeted_value_with_identity(
+                response,
+                searcher.config(),
+                Some(&identity),
+                None,
+            )
+            .map_err(|err| Self::serialization_error_response(&err));
         }
         Ok(Self::serialize_unbudgeted_value(response))
     }
@@ -1327,7 +1353,16 @@ impl DbtNovaServer {
                     Ok(payload) => match serde_json::to_value(SuccessResponse::new(payload, 1)) {
                         Ok(response) => {
                             if let Ok(searcher) = handle.get().await {
-                                match Self::serialize_budgeted_value(response, searcher.config()) {
+                                let identity = ManifestIdentity::from_config(
+                                    searcher.config(),
+                                    &self.surface.name,
+                                );
+                                match Self::serialize_budgeted_value_with_identity(
+                                    response,
+                                    searcher.config(),
+                                    Some(&identity),
+                                    None,
+                                ) {
                                     Ok(out) => {
                                         success = true;
                                         out

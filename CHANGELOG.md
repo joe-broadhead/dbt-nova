@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added the additive top-level `manifest` identity block
+  (`manifest_id`, `surface`, `storage_instance_id`) to MCP data-tool responses
+  and CLI `tool call` / `health check` envelopes.
+
 - Added an opt-in `nova.deploy.yaml` (`nova.deploy/v1`) deployment contract
   with manifest scopes, stable `manifest_id` values, per-scope SQL limits and
   provider selection, lazy multi-scope residency with LRU eviction, and
