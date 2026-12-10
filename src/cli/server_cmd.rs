@@ -246,19 +246,23 @@ async fn build_server_set(
                     "default surface '{default_surface}' is not present in the deployment plan"
                 ))
             })?;
-        let probe = scopes.handle_for_surface(&default.0, None).await?;
-        match probe.get().await {
-            Ok(loaded) => {
-                info!(
-                    manifest_id = config.manifest_id,
-                    entity_count = loaded.entity_count(),
-                    "manifest loaded"
-                );
+        let probe = scopes.preload_for_surface(&default.0, None).await?;
+        let ready_handle = probe.clone();
+        let manifest_id = config.manifest_id.clone();
+        tokio::spawn(async move {
+            match ready_handle.wait_ready().await {
+                Ok(loaded) => {
+                    info!(
+                        manifest_id = manifest_id,
+                        entity_count = loaded.entity_count(),
+                        "manifest loaded"
+                    );
+                }
+                Err(err) => {
+                    error!(manifest_id = manifest_id, error = %err, "manifest load failed");
+                }
             }
-            Err(err) => {
-                error!(error = %err, "manifest load failed");
-            }
-        }
+        });
         Ok(ServerSet {
             default_server: default.1.clone(),
             surfaces,
@@ -294,13 +298,18 @@ fn surface_tool_names(
     config: &DbtNovaConfig,
     surface: &crate::deploy::SurfacePolicy,
 ) -> std::collections::BTreeSet<String> {
+    let process_tools = config.resolved_mcp_tool_names();
     match &surface.tool_profile {
         Some(profile) => {
-            let mut scoped = config.clone();
-            scoped.tool_profile.clone_from(profile);
-            scoped.resolved_mcp_tool_names()
+            let profile_tools = crate::tools::catalog::mcp_tool_profile_names(profile)
+                .unwrap_or(&crate::tools::catalog::MCP_TOOL_NAMES);
+            profile_tools
+                .iter()
+                .filter(|name| process_tools.contains(**name))
+                .map(|name| (*name).to_string())
+                .collect()
         }
-        None => config.resolved_mcp_tool_names(),
+        None => process_tools,
     }
 }
 
@@ -569,6 +578,7 @@ mod tests {
 
     use super::{
         HttpServerSettings, apply_start_args, build_start_config, start_with_config_and_shutdown,
+        surface_tool_names,
     };
     use crate::cli::args::{ServerStartArgs, ServerTransportArg};
     use crate::config::{
@@ -821,6 +831,26 @@ mod tests {
         });
 
         assert_eq!(config.http_path, "/mcp");
+    }
+
+    #[test]
+    fn surface_tool_profile_intersects_process_allowlist() {
+        let config = DbtNovaConfig {
+            tool_allowlist: "search,execute_sql".to_string(),
+            ..Default::default()
+        };
+        let surface = crate::deploy::SurfacePolicy {
+            name: "hosted".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "default".to_string(),
+            tool_profile: Some("agent".to_string()),
+        };
+        let names = surface_tool_names(&config, &surface);
+        assert!(names.contains("search"));
+        assert!(
+            !names.contains("execute_sql"),
+            "surface profile must narrow the process allowlist"
+        );
     }
 
     #[test]

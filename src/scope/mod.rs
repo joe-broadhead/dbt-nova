@@ -17,6 +17,7 @@ use crate::error::DbtNovaError;
 use crate::manifest::search::{ManifestSearch, ManifestSearchHandle, ManifestStatus};
 
 const LEGACY_MANIFEST_ID: &str = "default";
+const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Read-only view of one configured scope, used by `list_manifests` and health.
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +39,7 @@ pub struct ScopeView {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScopeStats {
     pub resident_count: usize,
+    pub loading_count: usize,
     pub max_resident: usize,
     pub idle_ttl_secs: u64,
 }
@@ -60,6 +62,7 @@ enum Backend {
 struct RegistryState {
     scopes: BTreeMap<String, ScopePlan>,
     resident: RwLock<HashMap<String, Resident>>,
+    loading: Mutex<HashMap<String, ManifestSearchHandle>>,
     failed: RwLock<HashMap<String, Failure>>,
     load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -71,6 +74,7 @@ struct Resident {
 
 struct Failure {
     message: String,
+    attempted_at: Instant,
 }
 
 impl ScopeManager {
@@ -95,6 +99,7 @@ impl ScopeManager {
             backend: Backend::Registry(Box::new(RegistryState {
                 scopes: plan.scopes,
                 resident: RwLock::new(HashMap::new()),
+                loading: Mutex::new(HashMap::new()),
                 failed: RwLock::new(HashMap::new()),
                 load_locks: Mutex::new(HashMap::new()),
             })),
@@ -135,12 +140,16 @@ impl ScopeManager {
 
     /// Residency pool summary.
     pub async fn stats(&self) -> ScopeStats {
-        let resident_count = match &self.backend {
-            Backend::Legacy(_) => 1,
-            Backend::Registry(state) => state.resident.read().await.len(),
+        let (resident_count, loading_count) = match &self.backend {
+            Backend::Legacy(_) => (1, 0),
+            Backend::Registry(state) => (
+                state.resident.read().await.len(),
+                state.loading.lock().await.len(),
+            ),
         };
         ScopeStats {
             resident_count,
+            loading_count,
             max_resident: self.max_resident,
             idle_ttl_secs: self.idle_ttl_secs,
         }
@@ -238,18 +247,65 @@ impl ScopeManager {
         if let Some(handle) = self.touch_resident(state, manifest_id).await {
             return Ok(handle);
         }
+        if let Some(message) = self.cached_failure(state, manifest_id).await {
+            return Err(manifest_load_failed(manifest_id, &message));
+        }
+        if let Some(handle) = self.loading_handle(state, manifest_id).await {
+            return self.finish_load(state, manifest_id, handle).await;
+        }
 
         let load_lock = self.load_lock(state, manifest_id).await;
-        let _guard = load_lock.lock().await;
+        let guard = load_lock.lock().await;
 
-        // Another request may have loaded the scope while this one waited.
         if let Some(handle) = self.touch_resident(state, manifest_id).await {
             return Ok(handle);
         }
+        if let Some(handle) = self.loading_handle(state, manifest_id).await {
+            drop(guard);
+            return self.finish_load(state, manifest_id, handle).await;
+        }
+        if let Some(message) = self.cached_failure(state, manifest_id).await {
+            return Err(manifest_load_failed(manifest_id, &message));
+        }
 
         let handle = ManifestSearchHandle::spawn(scope.config.clone());
+        state
+            .loading
+            .lock()
+            .await
+            .insert(manifest_id.to_string(), handle.clone());
+        drop(guard);
+        self.finish_load(state, manifest_id, handle).await
+    }
+
+    async fn loading_handle(
+        &self,
+        state: &RegistryState,
+        manifest_id: &str,
+    ) -> Option<ManifestSearchHandle> {
+        state.loading.lock().await.get(manifest_id).cloned()
+    }
+
+    async fn cached_failure(&self, state: &RegistryState, manifest_id: &str) -> Option<String> {
+        let failed = state.failed.read().await;
+        let failure = failed.get(manifest_id)?;
+        if failure.attempted_at.elapsed() < FAILURE_BACKOFF {
+            return Some(failure.message.clone());
+        }
+        drop(failed);
+        state.failed.write().await.remove(manifest_id);
+        None
+    }
+
+    async fn finish_load(
+        &self,
+        state: &RegistryState,
+        manifest_id: &str,
+        handle: ManifestSearchHandle,
+    ) -> std::result::Result<ManifestSearchHandle, DbtNovaError> {
         match handle.wait_ready().await {
             Ok(_) => {
+                state.loading.lock().await.remove(manifest_id);
                 state.failed.write().await.remove(manifest_id);
                 state.resident.write().await.insert(
                     manifest_id.to_string(),
@@ -262,15 +318,84 @@ impl ScopeManager {
                 Ok(handle)
             }
             Err(error) => {
-                let message = sanitize_scope_error(&error.to_string(), &scope.source_hint);
+                state.loading.lock().await.remove(manifest_id);
+                let raw_source = state
+                    .scopes
+                    .get(manifest_id)
+                    .map_or("", |scope| scope.source_raw.as_str());
+                let message = sanitize_scope_error(&error.to_string(), raw_source);
                 state.failed.write().await.insert(
                     manifest_id.to_string(),
                     Failure {
                         message: message.clone(),
+                        attempted_at: Instant::now(),
                     },
                 );
                 Err(manifest_load_failed(manifest_id, &message))
             }
+        }
+    }
+
+    /// Start loading a scope without waiting for readiness.
+    ///
+    /// # Errors
+    /// Returns an error when the scope is unknown, invalid, or not granted.
+    pub async fn preload_for_surface(
+        self: &Arc<Self>,
+        surface: &SurfacePolicy,
+        manifest_id: Option<&str>,
+    ) -> std::result::Result<ManifestSearchHandle, DbtNovaError> {
+        let requested = manifest_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&surface.default_manifest_id);
+        if !surface.allows(requested) {
+            return Err(manifest_not_allowed_for_surface(
+                requested,
+                &surface.name,
+                &surface.allowed_manifest_ids(&self.manifest_ids()),
+            ));
+        }
+        match &self.backend {
+            Backend::Legacy(handle) => Ok(handle.clone()),
+            Backend::Registry(state) => {
+                let scope = state.scopes.get(requested).ok_or_else(|| {
+                    manifest_not_found(requested, &state.scopes.keys().cloned().collect::<Vec<_>>())
+                })?;
+                if let Some(error) = &scope.validation_error {
+                    return Err(manifest_invalid(requested, error));
+                }
+                if let Some(handle) = self.touch_resident(state, requested).await {
+                    return Ok(handle);
+                }
+                let mut loading = state.loading.lock().await;
+                if let Some(handle) = loading.get(requested) {
+                    return Ok(handle.clone());
+                }
+                let handle = ManifestSearchHandle::spawn(scope.config.clone());
+                loading.insert(requested.to_string(), handle.clone());
+                let manager = Arc::clone(self);
+                let requested = requested.to_string();
+                let completion = handle.clone();
+                tokio::spawn(async move {
+                    let _ = manager.complete_load(&requested, completion).await;
+                });
+                Ok(handle)
+            }
+        }
+    }
+
+    async fn complete_load(
+        &self,
+        manifest_id: &str,
+        handle: ManifestSearchHandle,
+    ) -> std::result::Result<(), DbtNovaError> {
+        match &self.backend {
+            Backend::Registry(state) => {
+                let _ = self.finish_load(state, manifest_id, handle).await;
+                Ok(())
+            }
+            Backend::Legacy(_) => Ok(()),
         }
     }
 
@@ -299,10 +424,26 @@ impl ScopeManager {
             return;
         }
         let now = Instant::now();
+        let expired = {
+            let resident = state.resident.read().await;
+            resident
+                .iter()
+                .filter(|(manifest_id, entry)| {
+                    manifest_id.as_str() != keep
+                        && now.duration_since(entry.last_used) >= self.idle_ttl
+                })
+                .map(|(manifest_id, _)| manifest_id.clone())
+                .collect::<Vec<_>>()
+        };
+        if expired.is_empty() {
+            return;
+        }
         let mut resident = state.resident.write().await;
-        resident.retain(|manifest_id, entry| {
-            manifest_id == keep || now.duration_since(entry.last_used) < self.idle_ttl
-        });
+        for manifest_id in expired {
+            if let Some(entry) = resident.remove(&manifest_id) {
+                entry.handle.shutdown();
+            }
+        }
     }
 
     async fn evict_over_capacity(&self, state: &RegistryState, keep: &str) {
@@ -323,7 +464,9 @@ impl ScopeManager {
             if resident.len() <= self.max_resident {
                 break;
             }
-            resident.remove(&manifest_id);
+            if let Some(entry) = resident.remove(&manifest_id) {
+                entry.handle.shutdown();
+            }
         }
     }
 
@@ -353,6 +496,7 @@ impl ScopeManager {
             }
             Backend::Registry(state) => {
                 let resident = state.resident.read().await;
+                let loading = state.loading.lock().await;
                 let failed = state.failed.read().await;
                 let now = Instant::now();
                 state
@@ -365,6 +509,8 @@ impl ScopeManager {
                             "invalid"
                         } else if resident_entry.is_some() {
                             "resident"
+                        } else if loading.contains_key(&scope.manifest_id) {
+                            "loading"
                         } else if failure.is_some() {
                             "failed"
                         } else {
@@ -392,10 +538,18 @@ impl ScopeManager {
     }
 }
 
-fn sanitize_scope_error(message: &str, source_hint: &str) -> String {
-    let mut sanitized = message.replace(source_hint, "<manifest>");
+fn sanitize_scope_error(message: &str, raw_source: &str) -> String {
+    let mut sanitized = if raw_source.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(raw_source, "<manifest>")
+    };
     if sanitized.len() > 300 {
-        sanitized.truncate(300);
+        let mut end = 300;
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized.truncate(end);
         sanitized.push_str("...");
     }
     sanitized
@@ -458,6 +612,26 @@ fn manifest_load_failed(requested: &str, error: &str) -> DbtNovaError {
     }
 }
 
+impl Drop for ScopeManager {
+    fn drop(&mut self) {
+        match &self.backend {
+            Backend::Legacy(handle) => handle.shutdown(),
+            Backend::Registry(state) => {
+                if let Ok(resident) = state.resident.try_read() {
+                    for entry in resident.values() {
+                        entry.handle.shutdown();
+                    }
+                }
+                if let Ok(loading) = state.loading.try_lock() {
+                    for handle in loading.values() {
+                        handle.shutdown();
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +650,7 @@ mod tests {
             explicit_storage_alias: true,
             source_kind: "file",
             source_hint: path.to_string(),
+            source_raw: path.to_string(),
             validation_error: None,
         }
     }
@@ -597,6 +772,84 @@ mod tests {
                     .unwrap()
                     .resident,
                 "prod should be evicted again"
+            );
+        });
+    }
+
+    #[test]
+    fn preload_completes_residency_and_eviction_cancels_the_old_handle() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let manifest = manifest.to_string_lossy().to_string();
+
+        let mut dev = scope_plan("dev", &manifest, "dev");
+        dev.config.storage_dir = temp
+            .path()
+            .join("dev-storage")
+            .to_string_lossy()
+            .to_string();
+        dev.config.manifest_refresh_secs = 0;
+        dev.config.search.enable_vector_search = false;
+        dev.config.search.enable_sparse_search = false;
+        dev.config.search.enable_reranker = false;
+        let mut prod = scope_plan("prod", &manifest, "prod");
+        prod.config.storage_dir = temp
+            .path()
+            .join("prod-storage")
+            .to_string_lossy()
+            .to_string();
+        prod.config.manifest_refresh_secs = 0;
+        prod.config.search.enable_vector_search = false;
+        prod.config.search.enable_sparse_search = false;
+        prod.config.search.enable_reranker = false;
+
+        let manager = Arc::new(ScopeManager::from_plan(plan_with(vec![dev, prod], 1)));
+        let surface = SurfacePolicy {
+            name: "local".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "dev".to_string(),
+            tool_profile: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let dev_handle = manager
+                .preload_for_surface(&surface, Some("dev"))
+                .await
+                .expect("dev preload");
+            dev_handle.wait_ready().await.expect("dev ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let views = manager.views().await;
+            assert_eq!(
+                views
+                    .iter()
+                    .find(|view| view.manifest_id == "dev")
+                    .unwrap()
+                    .status,
+                "resident"
+            );
+            let stats = manager.stats().await;
+            assert_eq!(stats.resident_count, 1);
+            assert_eq!(stats.loading_count, 0);
+
+            let prod_handle = manager
+                .preload_for_surface(&surface, Some("prod"))
+                .await
+                .expect("prod preload");
+            prod_handle.wait_ready().await.expect("prod ready");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                dev_handle.is_shutdown(),
+                "eviction must cancel the old refresh loop"
+            );
+            let views = manager.views().await;
+            assert_eq!(
+                views
+                    .iter()
+                    .find(|view| view.manifest_id == "prod")
+                    .unwrap()
+                    .status,
+                "resident"
             );
         });
     }

@@ -21,8 +21,8 @@ use crate::cli::eval_cmd::{
 };
 use crate::cli::health_cmd::build_cli_health_payload;
 use crate::cli::manifest::{
-    build_manifest_load_config, build_manifest_reload_config, build_manifest_warm_tool_response,
-    execute_manifest_load,
+    build_manifest_load_config_with_scope, build_manifest_reload_config_with_scope,
+    build_manifest_warm_tool_response, execute_manifest_load,
 };
 use crate::cli::nova_meta_cmd::build_nova_meta_tool_response;
 use crate::cli::output::{CliEnvelope, error_envelope};
@@ -298,13 +298,11 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     let explicit_manifest_id = extract_manifest_id(&mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
-    let mut config = build_manifest_load_config(&manifest_load_args_from_tool_args(args))
-        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
-    if let Some(manifest_id) = explicit_manifest_id {
-        config = crate::deploy::select_deploy_scope(&config, &manifest_id).map_err(|error| {
-            render_or_propagate_error(args, error, started.elapsed().as_millis())
-        })?;
-    }
+    let config = build_manifest_load_config_with_scope(
+        &manifest_load_args_from_tool_args(args),
+        explicit_manifest_id.as_deref(),
+    )
+    .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
@@ -368,13 +366,11 @@ async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) ->
     let reload_params: ReloadManifestParams = decode_tool_params("reload_manifest", params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let reload_args = build_reload_args_from_tool_call(args, &reload_params);
-    let mut config = build_manifest_reload_config(&reload_args)
-        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
-    if let Some(manifest_id) = explicit_manifest_id {
-        config = crate::deploy::select_deploy_scope(&config, &manifest_id).map_err(|error| {
-            render_or_propagate_error(args, error, started.elapsed().as_millis())
-        })?;
-    }
+    let config =
+        build_manifest_reload_config_with_scope(&reload_args, explicit_manifest_id.as_deref())
+            .map_err(|error| {
+                render_or_propagate_error(args, error, started.elapsed().as_millis())
+            })?;
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;

@@ -195,10 +195,14 @@ impl DbtNovaServer {
         permit_result.map_err(|err| Self::error_response(&err))
     }
 
-    async fn acquire_sql_permit_for_tool(&self) -> Result<Option<ConcurrencyPermit>, DbtNovaError> {
-        let Ok(searcher) = self.scopes.acquire_for_surface(&self.surface, None).await else {
-            return Ok(None);
-        };
+    async fn acquire_sql_permit_for_tool(
+        &self,
+        manifest_id: Option<&str>,
+    ) -> Result<Option<ConcurrencyPermit>, DbtNovaError> {
+        let searcher = self
+            .scopes
+            .acquire_for_surface(&self.surface, manifest_id)
+            .await?;
         let timeout = sql_queue_timeout(searcher.config());
         self.acquire_sql_permit(searcher.config(), timeout).await
     }
@@ -1217,10 +1221,14 @@ impl DbtNovaServer {
         description = "Run deterministic bridge eval assertions against the currently loaded MCP manifest. Disabled unless DBT_NOVA_MCP_ENABLE_EVAL_RUN=1 is set."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn run_eval(&self, params: Parameters<RunEvalParams>) -> ToolCallResponse {
-        self.handle_async("run_eval", None, None, |searcher| async move {
-            build_eval_run_tool_response(&searcher, &params.0).await
-        })
+    async fn run_eval(&self, params: Parameters<Scoped<RunEvalParams>>) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "run_eval",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { build_eval_run_tool_response(&searcher, &params.0).await },
+        )
         .await
     }
 
@@ -1298,10 +1306,17 @@ impl DbtNovaServer {
         description = "Replay supported deterministic Nova tool calls from a local trace JSONL file against the currently loaded MCP manifest. Unsupported, unsafe, under-specified, and execute_sql rows are skipped with explicit reasons."
     )]
     #[instrument(level = "info", skip(self, params))]
-    async fn replay_tool_trace(&self, params: Parameters<TraceReplayParams>) -> ToolCallResponse {
-        self.handle_async("replay_tool_trace", None, None, |searcher| async move {
-            build_trace_replay_tool_response(&searcher, &params.0).await
-        })
+    async fn replay_tool_trace(
+        &self,
+        params: Parameters<Scoped<TraceReplayParams>>,
+    ) -> ToolCallResponse {
+        let manifest_id = params.0.manifest_id.clone();
+        self.handle_async(
+            "replay_tool_trace",
+            None,
+            manifest_id.as_deref(),
+            |searcher| async move { build_trace_replay_tool_response(&searcher, &params.0).await },
+        )
         .await
     }
 
@@ -1337,11 +1352,17 @@ impl DbtNovaServer {
                 .allowed_manifest_ids(&self.scopes.manifest_ids());
             scopes.retain(|view| allowed.iter().any(|id| id == &view.manifest_id));
         }
+        let restricted = !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All);
+        let process_default = if restricted {
+            None
+        } else {
+            Some(self.scopes.default_manifest_id())
+        };
         let payload = serde_json::json!({
             "surface": self.surface.name,
             "deployment_contract": self.scopes.is_deploy_controlled(),
             "default_manifest_id": self.surface.default_manifest_id,
-            "process_default_manifest_id": self.scopes.default_manifest_id(),
+            "process_default_manifest_id": process_default,
             "scope_stats": self.scopes.stats().await,
             "scopes": scopes,
         });
@@ -1367,7 +1388,7 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self))]
     async fn health(&self) -> ToolCallResponse {
         let (mut payload, searcher) =
-            match self.scopes.handle_for_surface(&self.surface, None).await {
+            match self.scopes.preload_for_surface(&self.surface, None).await {
                 Ok(handle) => {
                     let payload = build_manifest_health_payload(&handle).await.payload;
                     let searcher = handle.get().await.ok();
@@ -1436,10 +1457,12 @@ impl DbtNovaServer {
         params: &ReloadManifestParams,
     ) -> std::result::Result<(), DbtNovaError> {
         if self.scopes.is_deploy_controlled()
-            && (params.manifest_path.is_some() || params.manifest_uri.is_some())
+            && (params.manifest_path.is_some()
+                || params.manifest_uri.is_some()
+                || params.storage_instance_id.is_some())
         {
             return Err(DbtNovaError::InvalidParams(
-                "manifest source is controlled by the deployment file; change the active scope with DBT_NOVA_MANIFEST_ID instead"
+                "manifest source and storage instance are controlled by the deployment file; change the active scope with DBT_NOVA_MANIFEST_ID instead"
                     .to_string(),
             ));
         }
@@ -1856,7 +1879,10 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn run_recipe(&self, params: Parameters<Scoped<RunRecipeParams>>) -> ToolCallResponse {
         let manifest_id = params.0.manifest_id.clone();
-        let permit = match Self::permit_from_result(self.acquire_sql_permit_for_tool().await) {
+        let permit = match Self::permit_from_result(
+            self.acquire_sql_permit_for_tool(manifest_id.as_deref())
+                .await,
+        ) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
         };
@@ -1925,7 +1951,10 @@ impl DbtNovaServer {
     #[instrument(level = "info", skip(self, params))]
     async fn execute_sql(&self, params: Parameters<Scoped<ExecuteSqlParams>>) -> ToolCallResponse {
         let manifest_id = params.0.manifest_id.clone();
-        let permit = match Self::permit_from_result(self.acquire_sql_permit_for_tool().await) {
+        let permit = match Self::permit_from_result(
+            self.acquire_sql_permit_for_tool(manifest_id.as_deref())
+                .await,
+        ) {
             Ok(permit) => permit,
             Err(response) => return Err(response),
         };

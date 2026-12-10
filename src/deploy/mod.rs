@@ -38,6 +38,7 @@ pub struct ScopePlan {
     pub explicit_storage_alias: bool,
     pub source_kind: &'static str,
     pub source_hint: String,
+    pub source_raw: String,
     pub validation_error: Option<String>,
 }
 
@@ -113,34 +114,27 @@ pub fn load_deploy_plan(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
     } else {
         Some(active)
     };
-    DeployPlan::load(Path::new(deploy_file), config, active_override).map(Some)
-}
-
-/// Re-select a scope for an explicit per-call `manifest_id`.
-///
-/// # Errors
-/// Returns an error when the id is not configured or the deployment file is invalid.
-pub fn select_deploy_scope(config: &DbtNovaConfig, manifest_id: &str) -> Result<DbtNovaConfig> {
-    if config.deploy_file.trim().is_empty() {
-        if manifest_id == "default" {
-            return Ok(config.clone());
+    let plan = DeployPlan::load(Path::new(deploy_file), config, active_override)?;
+    if plan.scopes.len() > 1 {
+        let inherited = [
+            ("DBT_NOVA_BOOTSTRAP_URI", &config.bootstrap_uri),
+            (
+                "DBT_NOVA_STORAGE_ARTIFACT_URI",
+                &config.storage_artifact_uri,
+            ),
+            (
+                "DBT_NOVA_METADATA_ARTIFACT_URI",
+                &config.metadata_artifact_uri,
+            ),
+            ("DBT_NOVA_MODELS_ARTIFACT_URI", &config.models_artifact_uri),
+        ];
+        if let Some((name, _)) = inherited.iter().find(|(_, value)| !value.trim().is_empty()) {
+            return Err(DbtNovaError::InvalidParams(format!(
+                "{name} is process-level and cannot be applied to multiple deployment scopes; use one scope or remove the artifact setting"
+            )));
         }
-        return Err(DbtNovaError::InvalidParams(format!(
-            "manifest_id '{manifest_id}' is not configured; no deployment file is active"
-        )));
     }
-    let plan = DeployPlan::load(
-        Path::new(config.deploy_file.trim()),
-        config,
-        Some(manifest_id),
-    )?;
-    let active = plan.scopes.get(&plan.default_scope).ok_or_else(|| {
-        DbtNovaError::InvalidParams(format!(
-            "active scope '{}' is not present in the deployment plan",
-            plan.default_scope
-        ))
-    })?;
-    Ok(active.config.clone())
+    Ok(Some(plan))
 }
 
 /// Resolve the active scope config for one-shot CLI commands.
@@ -149,6 +143,12 @@ pub fn select_deploy_scope(config: &DbtNovaConfig, manifest_id: &str) -> Result<
 /// Same as [`load_deploy_plan`], plus a missing active scope.
 pub fn resolve_deploy_config(config: DbtNovaConfig) -> Result<DbtNovaConfig> {
     let Some(plan) = load_deploy_plan(&config)? else {
+        let id = config.manifest_id.trim();
+        if !id.is_empty() && id != "default" {
+            return Err(DbtNovaError::InvalidParams(format!(
+                "manifest_id '{id}' requires DBT_NOVA_DEPLOY_FILE"
+            )));
+        }
         return Ok(config);
     };
     let active = plan.scopes.get(&plan.default_scope).ok_or_else(|| {
@@ -365,11 +365,7 @@ fn build_surfaces(
     let mut seen = BTreeSet::new();
     for surface in &file.surfaces {
         let name = surface.name.trim();
-        if name.is_empty() {
-            return Err(DbtNovaError::InvalidParams(
-                "surface name cannot be empty".to_string(),
-            ));
-        }
+        validate_surface_name(name)?;
         if !seen.insert(name.to_string()) {
             return Err(DbtNovaError::InvalidParams(format!(
                 "duplicate surface name '{name}' in deployment file"
@@ -434,6 +430,32 @@ fn build_surfaces(
     }
 
     Ok((surfaces, default_surface))
+}
+
+fn validate_surface_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(DbtNovaError::InvalidParams(format!(
+            "invalid surface name '{name}': use 1-64 lowercase letters, digits, '-' or '_'"
+        )));
+    }
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|value| value.is_ascii_lowercase() || value.is_ascii_digit());
+    let rest_ok = chars.all(|value| {
+        value.is_ascii_lowercase() || value.is_ascii_digit() || value == '-' || value == '_'
+    });
+    if !first_ok || !rest_ok {
+        return Err(DbtNovaError::InvalidParams(format!(
+            "invalid surface name '{name}': use 1-64 lowercase letters, digits, '-' or '_' and start alphanumeric"
+        )));
+    }
+    if matches!(name, "healthz" | "readyz" | "metrics") {
+        return Err(DbtNovaError::InvalidParams(format!(
+            "surface name '{name}' is reserved for a probe endpoint"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_surface_scopes(
@@ -580,6 +602,7 @@ fn build_scope_plan(
         explicit_storage_alias,
         source_kind: source_kind(&source_hint),
         source_hint: crate::utils::sanitize_uri(&source_hint),
+        source_raw: source_hint,
         validation_error,
     })
 }
@@ -607,15 +630,6 @@ fn apply_sql_overrides(config: &mut DbtNovaConfig, sql: &DeploySql) {
     }
     if let Some(value) = sql.min_poll_interval_ms {
         config.sql_min_poll_interval_ms = value;
-    }
-    if let Some(value) = sql.max_concurrent {
-        config.sql_max_concurrent = value;
-    }
-    if let Some(value) = sql.max_queue {
-        config.sql_max_queue = value;
-    }
-    if let Some(value) = sql.queue_timeout_ms {
-        config.sql_queue_timeout_ms = value;
     }
 }
 
@@ -752,12 +766,6 @@ struct DeploySql {
     max_poll_seconds: Option<u64>,
     #[serde(default)]
     min_poll_interval_ms: Option<u64>,
-    #[serde(default)]
-    max_concurrent: Option<usize>,
-    #[serde(default)]
-    max_queue: Option<usize>,
-    #[serde(default)]
-    queue_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1015,6 +1023,75 @@ surfaces:
         assert!(!hosted.allows("dev"));
         assert_eq!(hosted.default_manifest_id, "prod");
         assert_eq!(hosted.tool_profile.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn resolve_deploy_config_selects_the_requested_scope_from_the_base() {
+        let (_dir, path) = write_deploy(
+            r#"
+schema: nova.deploy/v1
+default_scope: analytics_dev
+scopes:
+  - manifest_id: analytics_dev
+    manifest:
+      path: ./dev.json
+    storage:
+      instance_id: analytics-dev
+    sql:
+      provider: duckdb
+  - manifest_id: analytics_prod
+    manifest:
+      path: ./prod.json
+    storage:
+      instance_id: analytics-prod
+    sql:
+      provider: snowflake
+"#,
+        );
+        let mut base = base_config();
+        base.deploy_file = path.display().to_string();
+        base.manifest_id = "analytics_prod".to_string();
+        // Simulate a caller that already resolved the default scope: the
+        // selected scope must not inherit its storage identity or provider.
+        base.storage_instance_id = "analytics-dev".to_string();
+        base.sql_provider = "duckdb".to_string();
+
+        let resolved = resolve_deploy_config(base).expect("resolved scope");
+        assert_eq!(resolved.manifest_id, "analytics_prod");
+        assert_eq!(resolved.storage_instance_id, "analytics-prod");
+        assert_eq!(resolved.sql_provider, "snowflake");
+    }
+
+    #[test]
+    fn rejects_invalid_surface_names_and_per_scope_concurrency_fields() {
+        let (_dir, path) = write_deploy(
+            r#"
+schema: nova.deploy/v1
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+surfaces:
+  - name: hosted/eu
+    scopes: ["*"]
+"#,
+        );
+        let error = DeployPlan::load(&path, &base_config(), None).expect_err("surface name");
+        assert!(error.to_string().contains("invalid surface name"));
+
+        let (_dir, path) = write_deploy(
+            r#"
+schema: nova.deploy/v1
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+    sql:
+      max_concurrent: 5
+"#,
+        );
+        let error = DeployPlan::load(&path, &base_config(), None).expect_err("concurrency field");
+        assert!(error.to_string().contains("invalid deployment file"));
     }
 
     #[test]

@@ -390,6 +390,17 @@ fn storage_path_for_search(search: &ManifestSearch) -> Result<PathBuf> {
 /// # Errors
 /// Returns an error if overrides are invalid or resulting configuration fails validation.
 pub fn build_manifest_load_config(args: &ManifestLoadArgs) -> Result<DbtNovaConfig> {
+    build_manifest_load_config_with_scope(args, None)
+}
+
+/// Builds a manifest-load configuration and selects an explicit deployment scope.
+///
+/// # Errors
+/// Returns an error if overrides are invalid or the selected scope is unknown.
+pub fn build_manifest_load_config_with_scope(
+    args: &ManifestLoadArgs,
+    manifest_id: Option<&str>,
+) -> Result<DbtNovaConfig> {
     let mut config = DbtNovaConfig::from_env();
     apply_manifest_common_overrides(
         &mut config,
@@ -399,6 +410,9 @@ pub fn build_manifest_load_config(args: &ManifestLoadArgs) -> Result<DbtNovaConf
         args.cleanup_storage_on_start,
         args.read_only,
     )?;
+    if let Some(manifest_id) = manifest_id {
+        config.manifest_id = manifest_id.to_string();
+    }
     let config = crate::deploy::resolve_deploy_config(config)?;
     finalize_manifest_config(config)
 }
@@ -408,6 +422,17 @@ pub fn build_manifest_load_config(args: &ManifestLoadArgs) -> Result<DbtNovaConf
 /// # Errors
 /// Returns an error if overrides are invalid or resulting configuration fails validation.
 pub fn build_manifest_reload_config(args: &ManifestReloadArgs) -> Result<DbtNovaConfig> {
+    build_manifest_reload_config_with_scope(args, None)
+}
+
+/// Builds a reload configuration and selects an explicit deployment scope.
+///
+/// # Errors
+/// Returns an error if overrides are invalid or the selected scope is unknown.
+pub fn build_manifest_reload_config_with_scope(
+    args: &ManifestReloadArgs,
+    manifest_id: Option<&str>,
+) -> Result<DbtNovaConfig> {
     let mut config = DbtNovaConfig::from_env();
     apply_manifest_common_overrides(
         &mut config,
@@ -419,6 +444,9 @@ pub fn build_manifest_reload_config(args: &ManifestReloadArgs) -> Result<DbtNova
     )?;
     if let Some(refresh_secs) = args.refresh_secs {
         config.manifest_refresh_secs = refresh_secs;
+    }
+    if let Some(manifest_id) = manifest_id {
+        config.manifest_id = manifest_id.to_string();
     }
     let config = crate::deploy::resolve_deploy_config(config)?;
     finalize_manifest_config(config)

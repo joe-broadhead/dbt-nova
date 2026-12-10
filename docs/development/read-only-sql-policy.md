@@ -32,13 +32,16 @@ configuration, credentials, or the network.
 | No `EXPLAIN ESTIMATE` / `(ANALYZE ...)` | all | `explain estimate select ...` | Executes the statement on some providers |
 | No locking reads | all | `select * from t for update` | Acquires row locks |
 | No DuckDB file scans | duckdb, generic | `read_csv`, `read_parquet`, `glob` | Reads files or URLs outside the warehouse |
-| No Databricks external reads | databricks | `read_files('/path')` | Reads external storage |
+| No Databricks external reads | databricks | `read_files('/path')`, `parquet.`\`s3://…\``, `http_request(...)`, `read_kafka(...)`, `secret(...)`, `ai_query(...)` | Reads external storage or secrets |
 | No BigQuery external queries | bigquery | `external_query('conn', '...')` | Reaches an external database |
+| No Snowflake external functions | snowflake | `infer_schema(...)`, `get_presigned_url(...)` | Reads external stage data |
 | No Snowflake system functions | snowflake | `system$cancel_all_queries(...)` | Side-effecting control functions |
-| No Snowflake stage relations | snowflake | `select $1 from @stage` | Reads external stage files |
+| No Snowflake stage relations | snowflake | `select $1 from @stage` | Reads external stage files; parse failure is reported as a stage denial |
 
 Provider rules are scoped: `read_csv(order_id)` is a legitimate user function on
-Databricks and is not blocked there.
+Databricks and is not blocked there. The provider tables are known-function
+denylists, not an exhaustive inventory of every UDF or provider extension.
+BigQuery ML functions such as `ML.GENERATE_TEXT` are not name-inspected.
 
 ## Provider posture
 
@@ -55,7 +58,8 @@ No provider is reported as `enforced` without code-level evidence. Treat
 ## Residual risk
 
 - Unknown user-defined functions are not inspected by name. A warehouse UDF can
-  still have side effects; provision read-only credentials.
+  still have side effects; provision read-only credentials. The provider tables
+  cover the known dangerous families, not every extension.
 - The statement policy cannot prove that a credential is read-only.
 - A parse failure denies the statement, so a valid provider-specific statement
   may be rejected until the parser or dialect mapping learns it. This is

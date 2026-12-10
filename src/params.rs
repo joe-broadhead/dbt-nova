@@ -62,7 +62,14 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Scoped<T> {
             .cloned()
             .ok_or_else(|| serde::de::Error::custom("tool arguments must be a JSON object"))?;
         let manifest_id = match object.remove("manifest_id") {
-            Some(JsonValue::String(value)) => Some(value),
+            Some(JsonValue::String(value)) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
             Some(JsonValue::Null) | None => None,
             Some(_) => {
                 return Err(serde::de::Error::custom("manifest_id must be a string"));
@@ -1323,6 +1330,16 @@ mod scoped_tests {
         .expect("scoped params");
         assert_eq!(scoped.manifest_id.as_deref(), Some("analytics_prod"));
         assert_eq!(scoped.params.query, "orders");
+    }
+
+    #[test]
+    fn scoped_treats_blank_manifest_id_as_absent() {
+        let scoped: Scoped<SearchParams> = serde_json::from_value(json!({
+            "manifest_id": "   ",
+            "query": "orders"
+        }))
+        .expect("blank selector");
+        assert!(scoped.manifest_id.is_none());
     }
 
     #[test]

@@ -47,8 +47,7 @@ required.
 | `storage.instance_id` | no | Explicit storage alias; required to share an instance between scopes |
 | `storage.dir` | no | Storage base directory for this scope |
 | `sql.provider` | no | `databricks`, `bigquery`, `snowflake`, or `duckdb` |
-| `sql.max_*` | no | Per-scope SQL caps (`max_row_limit`, `max_byte_limit`, `max_chunks`, `max_poll_seconds`, `max_concurrent`, `max_queue`) |
-| `sql.queue_timeout_ms` | no | Per-scope SQL queue timeout |
+| `sql.max_*` | no | Per-scope result caps (`max_row_limit`, `max_byte_limit`, `max_chunks`, `max_poll_seconds`, `min_poll_interval_ms`); concurrency and queue limits stay process-level |
 | `recipes_dir` | no | Recipe analysis prefix |
 
 `defaults.sql` applies to every scope before its own `sql` overrides.
@@ -73,7 +72,9 @@ surfaces:
 ```
 
 `scopes: ["*"]` means every configured scope and must be the only entry in the
-list. A surface `default_scope` must be allowed by that surface.
+list. A surface `default_scope` must be allowed by that surface. Surface names
+use the same character set as `manifest_id`; `healthz`, `readyz`, and `metrics`
+are reserved.
 
 Hosted HTTP mounts one MCP endpoint per surface:
 
@@ -93,9 +94,10 @@ to load; later requests reuse it. The residency pool is bounded by
 scope when full. `DBT_NOVA_SCOPE_IDLE_TTL_SECS` evicts idle scopes even when the
 pool is not full.
 
-Eviction is safe for in-flight requests: a request holds an `Arc` to its
-searcher, so dropping the pool entry does not interrupt work. The next request
-reloads the scope.
+Eviction cancels the scope's background refresh loop and drops the pool
+entry. A request that already holds an `Arc` to its searcher keeps it alive
+until that request completes; the next request reloads the scope. The
+`loading` status reports a scope whose load is in flight.
 
 `list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
 `invalid` scopes, plus the residency pool stats.
@@ -140,5 +142,6 @@ source in the deployment file instead.
   not implemented yet.
 - `reload_manifest` cannot repoint a deployment-controlled scope. Change
   `DBT_NOVA_MANIFEST_ID` and restart to serve a different scope.
-- Cross-scope reads are denied. A query executes against the selected scope's
-  provider and limits only.
+- Nova does not route a query to another scope's provider. Warehouse
+  credentials are process-level in v1, so those credentials may still permit
+  reads across tables; warehouse ACLs remain authoritative.
