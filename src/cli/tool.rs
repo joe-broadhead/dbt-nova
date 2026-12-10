@@ -50,7 +50,7 @@ use crate::params::{
     TraceReplayParams, TraceSummarizeParams, ValidateDagParams, ValidateEvalSuiteParams,
     ValidateNovaMetaParams, WarmManifestParams,
 };
-use crate::responses::SuccessResponse;
+use crate::responses::{ManifestIdentity, SuccessResponse};
 
 use super::{DispatchError, DispatchResult};
 
@@ -330,10 +330,12 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     );
 
     if args.json {
+        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
+            Some(identity),
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -389,10 +391,12 @@ async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) ->
     );
 
     if args.json {
+        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
+            Some(identity),
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -413,9 +417,15 @@ fn tool_call_success_envelope(
     command: impl Into<String>,
     result: JsonValue,
     elapsed_ms: u128,
+    identity: Option<ManifestIdentity>,
 ) -> CliEnvelope<JsonValue> {
     let (data, tool_response_meta) = split_tool_success_response(result);
-    CliEnvelope::success_with_tool_response(command, data, tool_response_meta, elapsed_ms)
+    let envelope =
+        CliEnvelope::success_with_tool_response(command, data, tool_response_meta, elapsed_ms);
+    match identity {
+        Some(identity) => envelope.with_manifest(identity),
+        None => envelope,
+    }
 }
 
 fn split_tool_success_response(result: JsonValue) -> (JsonValue, Option<JsonValue>) {
@@ -1455,6 +1465,7 @@ mod tests {
                 ]
             }),
             7,
+            None,
         );
         let payload = serde_json::to_value(envelope).expect("serialize CLI envelope");
 
@@ -1503,7 +1514,7 @@ mod tests {
         )
         .await
         .expect("agent readiness");
-        let envelope = tool_call_success_envelope("tool call get_agent_readiness", result, 9);
+        let envelope = tool_call_success_envelope("tool call get_agent_readiness", result, 9, None);
         let payload = serde_json::to_value(envelope).expect("serialize CLI envelope");
 
         assert_cli_envelope_schema(&payload);

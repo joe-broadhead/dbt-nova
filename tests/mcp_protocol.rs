@@ -700,6 +700,24 @@ async fn mcp_stdio_no_warm_catalog_smoke_calls_every_tool_after_readiness() {
             Some(&json!(true)),
             "{name} should succeed: {payload}"
         );
+        if name != "list_manifests" {
+            assert_eq!(
+                payload["manifest"]["manifest_id"],
+                json!("default"),
+                "{name} should identify its manifest: {payload}"
+            );
+            assert_eq!(
+                payload["manifest"]["surface"],
+                json!("local"),
+                "{name} should identify its surface: {payload}"
+            );
+            assert!(
+                payload["manifest"]["storage_instance_id"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{name} should identify its storage instance: {payload}"
+            );
+        }
         called.push(name);
     }
 
