@@ -1083,6 +1083,33 @@ impl SqlProvider for DuckDbProvider {
         "duckdb"
     }
 
+    fn read_only_capability(
+        &self,
+        _config: &crate::config::DbtNovaConfig,
+    ) -> super::ReadOnlyCapability {
+        let external_access =
+            parse_bool_env("DBT_NOVA_DUCKDB_ALLOW_EXTERNAL_ACCESS").unwrap_or(false);
+        super::ReadOnlyCapability {
+            posture: super::ReadOnlyPosture::Enforced,
+            basis: if external_access {
+                vec![
+                    "connection_access_mode_read_only",
+                    "external_access_enabled_bounded",
+                ]
+            } else {
+                vec![
+                    "connection_access_mode_read_only",
+                    "external_access_disabled",
+                ]
+            },
+            external_access: if external_access {
+                super::ExternalAccess::Enabled
+            } else {
+                super::ExternalAccess::Disabled
+            },
+        }
+    }
+
     fn execute<'a>(
         &'a self,
         params: &'a ExecuteSqlParams,

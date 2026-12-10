@@ -64,6 +64,9 @@ pub(crate) async fn build_cli_health_payload(searcher: &ManifestSearch) -> JsonV
             "sql_concurrency".to_string(),
             static_concurrency_snapshot(config.sql_max_concurrent, config.sql_max_queue),
         );
+        if let Some(sql) = crate::warehouse::sql_read_only_snapshot(config) {
+            base.insert("sql".to_string(), sql);
+        }
         // CLI mode has no long-lived MCP server metrics store.
         base.insert("tool_metrics".to_string(), serde_json::json!({}));
     }
@@ -287,6 +290,11 @@ mod tests {
         assert!(payload["manifest_cache"].is_object());
         assert!(payload["search_concurrency"].is_object());
         assert!(payload["sql_concurrency"].is_object());
+        assert_eq!(payload["sql"]["provider"], serde_json::json!("databricks"));
+        assert_eq!(
+            payload["sql"]["read_only"]["posture"],
+            serde_json::json!("declared")
+        );
     }
 
     #[tokio::test]

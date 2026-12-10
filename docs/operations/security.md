@@ -39,6 +39,22 @@ prove that the configured credential is read-only, and it does not inspect
 unknown user-defined functions. Use least-privilege read-only credentials and
 keep `execute_sql` denied on discovery-only surfaces.
 
+## Read-only Provider Posture
+
+`health` reports `sql.read_only` with the provider, the statement policy
+version, an evidence list, and the external-access state.
+
+- `enforced`: Nova controls the execution surface. DuckDB opens with
+  `AccessMode::ReadOnly` and disables external access unless the operator opts
+  into a bounded directory.
+- `declared`: Nova enforces the statement policy only. Databricks, BigQuery,
+  and Snowflake read-only behaviour depends on the credential grants
+  provisioned by the operator.
+
+No provider is reported as `enforced` without code-level evidence. Treat
+`declared` as a signal to audit the warehouse credential, not as a weakness in
+the statement policy.
+
 ## DuckDB SQL Sandbox
 
 DuckDB `execute_sql` runs read-only queries and, by default, disables

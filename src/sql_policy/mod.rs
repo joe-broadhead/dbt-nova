@@ -27,6 +27,11 @@ use sqlparser::parser::Parser;
 
 use crate::error::{DbtNovaError, Result};
 
+/// Version marker for the read-only statement policy.
+///
+/// Bump this when the accepted statement surface or denial rules change.
+pub(crate) const STATEMENT_POLICY_VERSION: &str = "nova.sql.read_only/v1";
+
 use denial::ReadOnlyDenial;
 
 /// Provider families that carry distinct read-only rules.

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `health.sql.read_only` posture reporting (`declared` vs `enforced`)
+  with evidence and external-access state, so operators can distinguish
+  connection-enforced DuckDB reads from statement-only checks on warehouse
+  providers.
 - Hardened `execute_sql` and `run_recipe` with a typed read-only statement
   policy that rejects `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`, locking reads,
   `SELECT INTO`, and provider-specific external-access or system functions
