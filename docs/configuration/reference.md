@@ -18,6 +18,8 @@ see [Modes & Combinations](../getting-started/modes-and-combinations.md).
 - `DBT_MANIFEST_PATH` – path to `manifest.json` (default: `manifest.json`)
 - `DBT_NOVA_MANIFEST_URI` – optional manifest URI (`file://`, `http(s)://`, `dbfs://`, `s3://`, `gs://`)
 - `DBT_NOVA_CATALOG_PATH` – optional dbt `catalog.json` path/URI for warehouse column types and stats; when unset, a local sibling `catalog.json` next to the resolved manifest is loaded if present
+- `DBT_NOVA_DEPLOY_FILE` – optional `nova.deploy.yaml` deployment file; when set, manifest scopes and surfaces are loaded from the file and an explicit manifest path/URI is rejected
+- `DBT_NOVA_MANIFEST_ID` – active manifest scope id (default: `default`; must exist in the deployment file)
 - `DBT_NOVA_MANIFEST_CACHE_DIR` – optional local cache dir for remote manifests (default: `<storage_root>/manifests`)
 - `DBT_NOVA_MANIFEST_REFRESH_SECS` – refresh interval for remote manifests (`0` = never refresh, default: `300`)
 - `DBT_NOVA_MANIFEST_MAX_BYTES` – max bytes allowed for remote manifest fetches (`0` = unlimited, default: `268435456`)
@@ -283,6 +285,8 @@ Instance directories live under `<storage_root>/instances/<instance_id>`.
 - `DBT_NOVA_SQL_MAX_CONCURRENT` – max concurrent SQL executions across `execute_sql` and `run_recipe` (`0` = unlimited, default: `10`)
 - `DBT_NOVA_SQL_MAX_QUEUE` – max queued SQL executions while all slots are busy (default: `20`)
 - `DBT_NOVA_SQL_QUEUE_TIMEOUT_MS` – max wait time for a SQL execution slot (`0` disables timeout, default: `30000`)
+- `DBT_NOVA_SCOPE_MAX_RESIDENT` – max manifest scopes kept resident in memory (`0` = unlimited, default: `1`)
+- `DBT_NOVA_SCOPE_IDLE_TTL_SECS` – idle seconds before a resident scope can be evicted (`0` disables idle eviction, default: `900`)
 
 ## Lineage
 

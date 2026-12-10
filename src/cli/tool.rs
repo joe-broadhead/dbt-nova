@@ -63,7 +63,7 @@ struct ToolRegistryEntry {
     dispatch: ToolDispatchFn,
 }
 
-const TOOL_REGISTRY: [ToolRegistryEntry; 53] = [
+const TOOL_REGISTRY: [ToolRegistryEntry; 54] = [
     ToolRegistryEntry {
         name: "search",
         dispatch: dispatch_search,
@@ -183,6 +183,10 @@ const TOOL_REGISTRY: [ToolRegistryEntry; 53] = [
     ToolRegistryEntry {
         name: "health",
         dispatch: dispatch_health,
+    },
+    ToolRegistryEntry {
+        name: "list_manifests",
+        dispatch: dispatch_list_manifests,
     },
     ToolRegistryEntry {
         name: "reload_manifest",
@@ -1038,6 +1042,40 @@ fn dispatch_health(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'
     })
 }
 
+fn dispatch_list_manifests(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'_> {
+    Box::pin(async move {
+        decode_empty_params("list_manifests", params)?;
+        let config = searcher.config();
+        let source = if config.manifest_uri.trim().is_empty() {
+            config.manifest_path.as_str()
+        } else {
+            config.manifest_uri.as_str()
+        };
+        let payload = serde_json::json!({
+            "surface": "local",
+            "deployment_contract": !config.deploy_file.trim().is_empty(),
+            "default_manifest_id": &config.manifest_id,
+            "process_default_manifest_id": &config.manifest_id,
+            "scope_stats": {
+                "resident_count": 1,
+                "max_resident": config.scope_max_resident,
+                "idle_ttl_secs": config.scope_idle_ttl_secs,
+            },
+            "scopes": [{
+                "manifest_id": &config.manifest_id,
+                "status": "resident",
+                "resident": true,
+                "storage_instance_id": &config.storage_instance_id,
+                "sql_provider": &config.sql_provider,
+                "source_kind": if config.manifest_uri.trim().is_empty() { "file" } else { "uri" },
+                "source_hint": crate::utils::sanitize_uri(source),
+            }],
+        });
+        serde_json::to_value(SuccessResponse::new(payload, 1))
+            .map_err(|error| DbtNovaError::ServerError(error.to_string()))
+    })
+}
+
 fn dispatch_reload_manifest(_searcher: &ManifestSearch, _params: JsonValue) -> ToolFuture<'_> {
     Box::pin(async move {
         Err(DbtNovaError::InvalidParams(
@@ -1218,6 +1256,7 @@ mod tests {
         let empty_param_tools = [
             "show_metadata",
             "health",
+            "list_manifests",
             "list_tags",
             "list_packages",
             "list_databases",
@@ -1327,6 +1366,31 @@ mod tests {
         assert!(result["data"]["tool_metrics"].is_object());
         assert!(result["data"]["search_concurrency"].is_object());
         assert!(result["data"]["sql_concurrency"].is_object());
+    }
+
+    #[tokio::test]
+    async fn dispatch_list_manifests_reports_active_scope() {
+        let searcher = fixture_searcher().await;
+        let result = dispatch_tool(&searcher, "list_manifests", serde_json::json!({}))
+            .await
+            .expect("list_manifests");
+        assert_eq!(result["success"], serde_json::json!(true));
+        assert_eq!(
+            result["data"]["default_manifest_id"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            result["data"]["deployment_contract"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            result["data"]["scopes"][0]["manifest_id"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            result["data"]["scopes"][0]["status"],
+            serde_json::json!("resident")
+        );
     }
 
     #[tokio::test]

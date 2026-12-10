@@ -113,6 +113,7 @@ nav:
   - Configuration:
     - Reference: configuration/reference.md
     - Manifest Sources: configuration/manifest-sources.md
+    - Deployment Scopes: configuration/deployment-file.md
     - Search Defaults: configuration/search-defaults.md
     - Tuning: configuration/tuning.md
   - API:

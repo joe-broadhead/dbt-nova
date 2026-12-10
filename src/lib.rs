@@ -5,12 +5,14 @@
 pub mod cli;
 pub mod config;
 pub mod dbt_types;
+pub(crate) mod deploy;
 pub mod error;
 pub mod logging;
 pub mod manifest;
 pub mod nova_meta;
 pub mod params;
 pub mod responses;
+pub(crate) mod scope;
 pub mod server;
 pub(crate) mod sql_policy;
 pub mod tools;

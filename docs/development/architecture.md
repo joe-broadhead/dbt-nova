@@ -39,7 +39,7 @@ flowchart TD
 
 ## Architecture Overview (Detailed)
 
-### Tool Map (canonical 53 MCP tools, profile-filtered at runtime)
+### Tool Map (canonical 54 MCP tools, profile-filtered at runtime)
 
 <div class="diagram-large diagram-vertical" markdown>
 

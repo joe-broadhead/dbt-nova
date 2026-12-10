@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added an opt-in `nova.deploy.yaml` (`nova.deploy/v1`) deployment contract
+  with manifest scopes, stable `manifest_id` values, per-scope SQL limits and
+  provider selection, lazy multi-scope residency with LRU eviction, and
+  surface scope grants, plus a `list_manifests` discovery tool. Legacy env-only
+  mode remains a single `default` scope.
 - Added `health.sql.read_only` posture reporting (`declared` vs `enforced`)
   with evidence and external-access state, so operators can distinguish
   connection-enforced DuckDB reads from statement-only checks on warehouse

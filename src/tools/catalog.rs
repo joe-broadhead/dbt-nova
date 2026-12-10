@@ -1,5 +1,5 @@
 /// Canonical MCP tool names exposed by dbt-nova.
-pub const MCP_TOOL_NAMES: [&str; 53] = [
+pub const MCP_TOOL_NAMES: [&str; 54] = [
     "search",
     "search_indicator",
     "indicator_inventory",
@@ -30,6 +30,7 @@ pub const MCP_TOOL_NAMES: [&str; 53] = [
     "replay_tool_trace",
     "show_metadata",
     "health",
+    "list_manifests",
     "reload_manifest",
     "warm_manifest",
     "show_config",
@@ -84,6 +85,7 @@ pub const MCP_AGENT_TOOL_PROFILE: &[&str] = &[
     "validate_dag",
     "show_metadata",
     "health",
+    "list_manifests",
     "list_tags",
     "list_packages",
     "list_databases",
@@ -116,6 +118,7 @@ pub const MCP_ANALYST_TOOL_PROFILE: &[&str] = &[
     "get_impact",
     "show_metadata",
     "health",
+    "list_manifests",
     "list_tags",
     "list_packages",
     "list_databases",
@@ -151,6 +154,7 @@ pub const MCP_ENGINEER_TOOL_PROFILE: &[&str] = &[
     "validate_nova_meta",
     "show_metadata",
     "health",
+    "list_manifests",
     "list_tags",
     "list_packages",
     "list_databases",
@@ -188,6 +192,7 @@ pub const MCP_GOVERNANCE_TOOL_PROFILE: &[&str] = &[
     "validate_nova_meta",
     "show_metadata",
     "health",
+    "list_manifests",
     "list_tags",
     "list_packages",
     "list_databases",
@@ -205,6 +210,7 @@ pub const MCP_GOVERNANCE_TOOL_PROFILE: &[&str] = &[
 /// Operator profile exposes operational, eval, trace, config, and storage tools.
 pub const MCP_OPS_TOOL_PROFILE: &[&str] = &[
     "health",
+    "list_manifests",
     "show_metadata",
     "reload_manifest",
     "warm_manifest",
@@ -286,7 +292,7 @@ macro_rules! mcp_tool_contract {
     };
 }
 
-pub const MCP_TOOL_CONTRACTS: [McpToolContract; 53] = [
+pub const MCP_TOOL_CONTRACTS: [McpToolContract; 54] = [
     mcp_tool_contract!("search", Stable, "#search"),
     mcp_tool_contract!("search_indicator", Stable, "#search_indicator"),
     mcp_tool_contract!("indicator_inventory", Stable, "#indicator_inventory"),
@@ -346,6 +352,7 @@ pub const MCP_TOOL_CONTRACTS: [McpToolContract; 53] = [
     mcp_tool_contract!("replay_tool_trace", Stable, "#replay_tool_trace"),
     mcp_tool_contract!("show_metadata", Stable, "#show_metadata"),
     mcp_tool_contract!("health", Stable, "#health"),
+    mcp_tool_contract!("list_manifests", Stable, "#list_manifests"),
     mcp_tool_contract!(
         "reload_manifest",
         StableGated,
@@ -859,6 +866,7 @@ mod tests {
             "validate_dag",
             "show_metadata",
             "health",
+            "list_manifests",
             "list_tags",
             "list_packages",
             "list_databases",
