@@ -75,6 +75,16 @@ surfaces:
 `scopes: ["*"]` means every configured scope and must be the only entry in the
 list. A surface `default_scope` must be allowed by that surface.
 
+Hosted HTTP mounts one MCP endpoint per surface:
+
+- `/mcp/<surface>` for each declared surface
+- `/mcp` for the `default_surface`
+
+Each surface has its own MCP session manager, so a session created on
+`/mcp/hosted` cannot be reused on `/mcp/local`. The tool catalog is filtered by
+the surface `tool_profile`, which lets an operator expose a discovery-only
+`agent` surface next to a SQL-enabled local surface.
+
 ## Residency
 
 Scopes are loaded lazily. The first request for a scope waits for its manifest

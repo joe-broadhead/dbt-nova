@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Mounted one hosted MCP endpoint per deployment surface
+  (`/mcp/<surface>` plus `/mcp` for the default surface), with isolated MCP
+  sessions and per-surface tool profiles.
+
 - Added the additive top-level `manifest` identity block
   (`manifest_id`, `surface`, `storage_instance_id`) to MCP data-tool responses
   and CLI `tool call` / `health check` envelopes.

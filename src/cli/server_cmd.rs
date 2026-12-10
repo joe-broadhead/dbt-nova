@@ -156,6 +156,13 @@ fn apply_start_args(
     config
 }
 
+struct ServerSet {
+    surfaces: Vec<(Arc<crate::deploy::SurfacePolicy>, DbtNovaServer)>,
+    default_surface: String,
+    default_server: DbtNovaServer,
+    probe: ManifestSearchHandle,
+}
+
 async fn start_with_config_and_shutdown(
     mut config: DbtNovaConfig,
     shutdown: CancellationToken,
@@ -198,16 +205,50 @@ async fn start_with_config_and_shutdown(
         None
     };
 
-    let (server, searcher) = match deploy_plan {
+    let server_set = build_server_set(&config, deploy_plan).await?;
+    match transport {
+        ServerTransport::Stdio => serve_stdio(server_set.default_server, shutdown).await,
+        ServerTransport::StreamableHttp => {
+            serve_streamable_http(
+                server_set,
+                http_settings.expect("HTTP settings are initialized for streamable HTTP"),
+                shutdown,
+            )
+            .await
+        }
+    }
+}
+
+async fn build_server_set(
+    config: &DbtNovaConfig,
+    deploy_plan: Option<crate::deploy::DeployPlan>,
+) -> Result<ServerSet> {
+    match deploy_plan {
         Some(plan) => {
-            let surface = plan.surface(None).cloned().ok_or_else(|| {
-                DbtNovaError::InvalidParams("deployment plan has no default surface".to_string())
-            })?;
-            let surface = Arc::new(surface);
-            let exposed_tools = surface_tool_names(&config, &surface);
+            let default_surface = plan.default_surface.clone();
+            let surfaces_decl = plan.surfaces.clone();
             let scopes = Arc::new(ScopeManager::from_plan(plan));
-            let searcher = scopes.handle_for_surface(&surface, None).await?;
-            match searcher.get().await {
+            let mut surfaces = Vec::with_capacity(surfaces_decl.len());
+            for surface in surfaces_decl {
+                let surface = Arc::new(surface);
+                let exposed_tools = surface_tool_names(config, &surface);
+                let server = DbtNovaServer::new_with_scopes(
+                    Arc::clone(&scopes),
+                    Arc::clone(&surface),
+                    &exposed_tools,
+                );
+                surfaces.push((surface, server));
+            }
+            let default = surfaces
+                .iter()
+                .find(|(surface, _)| surface.name == default_surface)
+                .ok_or_else(|| {
+                    DbtNovaError::InvalidParams(format!(
+                        "default surface '{default_surface}' is not present in the deployment plan"
+                    ))
+                })?;
+            let probe = scopes.handle_for_surface(&default.0, None).await?;
+            match probe.get().await {
                 Ok(loaded) => {
                     info!(
                         manifest_id = config.manifest_id,
@@ -219,13 +260,17 @@ async fn start_with_config_and_shutdown(
                     error!(error = %err, "manifest load failed");
                 }
             }
-            let server = DbtNovaServer::new_with_scopes(scopes, surface, &exposed_tools);
-            (server, searcher)
+            Ok(ServerSet {
+                default_server: default.1.clone(),
+                surfaces,
+                default_surface,
+                probe,
+            })
         }
         None => {
             let exposed_tools = config.resolved_mcp_tool_names();
-            let searcher = ManifestSearchHandle::spawn(config);
-            let ready_handle = searcher.clone();
+            let probe = ManifestSearchHandle::spawn(config.clone());
+            let ready_handle = probe.clone();
             tokio::spawn(async move {
                 match ready_handle.wait_ready().await {
                     Ok(loaded) => {
@@ -236,21 +281,14 @@ async fn start_with_config_and_shutdown(
                     }
                 }
             });
-            let server = DbtNovaServer::new_with_exposed_tools(searcher.clone(), &exposed_tools);
-            (server, searcher)
-        }
-    };
-
-    match transport {
-        ServerTransport::Stdio => serve_stdio(server, shutdown).await,
-        ServerTransport::StreamableHttp => {
-            serve_streamable_http(
-                server,
-                searcher,
-                http_settings.expect("HTTP settings are initialized for streamable HTTP"),
-                shutdown,
-            )
-            .await
+            let surface = Arc::new(crate::deploy::SurfacePolicy::legacy());
+            let server = DbtNovaServer::new_with_exposed_tools(probe.clone(), &exposed_tools);
+            Ok(ServerSet {
+                surfaces: vec![(surface, server.clone())],
+                default_surface: "local".to_string(),
+                default_server: server,
+                probe,
+            })
         }
     }
 }
@@ -324,11 +362,17 @@ async fn serve_stdio(server: DbtNovaServer, shutdown: CancellationToken) -> Resu
 }
 
 async fn serve_streamable_http(
-    server: DbtNovaServer,
-    searcher: ManifestSearchHandle,
+    server_set: ServerSet,
     settings: HttpServerSettings,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let ServerSet {
+        surfaces,
+        default_surface,
+        default_server,
+        probe,
+    } = server_set;
+
     let mut transport_config = StreamableHttpServerConfig::default();
     transport_config.stateful_mode = settings.stateful_mode;
     transport_config.sse_keep_alive = secs_to_option(settings.sse_keep_alive_secs);
@@ -340,28 +384,47 @@ async fn serve_streamable_http(
         }
     }
 
-    let metrics = server.tool_metrics();
-    let service: StreamableHttpService<DbtNovaServer, LocalSessionManager> =
-        StreamableHttpService::new(
+    let metrics = default_server.tool_metrics();
+    let service_config = transport_config.clone();
+    let make_service = move |server: DbtNovaServer| {
+        StreamableHttpService::<DbtNovaServer, LocalSessionManager>::new(
             move || Ok::<DbtNovaServer, io::Error>(server.clone()),
             std::sync::Arc::default(),
-            transport_config,
-        );
+            service_config.clone(),
+        )
+    };
 
     let base_app = Router::new()
         .route("/healthz", get(http_liveness))
         .route("/readyz", get(http_readiness))
         .route("/metrics", get(http_metrics))
         .with_state(HostedProbeState {
-            searcher,
+            searcher: probe,
             metrics,
             metrics_enabled: settings.metrics_enabled,
         });
 
-    let app = if settings.path == "/" {
-        base_app.fallback_service(service)
+    let base_path = settings.path.trim_end_matches('/').to_string();
+    let mut app = base_app;
+    for (surface, server) in surfaces {
+        let path = if base_path.is_empty() {
+            format!("/{}", surface.name)
+        } else {
+            format!("{base_path}/{}", surface.name)
+        };
+        info!(
+            surface = %surface.name,
+            path = %path,
+            "hosted MCP surface mounted"
+        );
+        app = app.nest_service(&path, make_service(server));
+    }
+
+    let default_service = make_service(default_server);
+    app = if base_path.is_empty() {
+        app.fallback_service(default_service)
     } else {
-        base_app.nest_service(settings.path.as_str(), service)
+        app.route_service(&base_path, default_service)
     };
     let app = if settings.max_body_bytes > 0 {
         app.layer(RequestBodyLimitLayer::new(settings.max_body_bytes))
@@ -394,6 +457,7 @@ async fn serve_streamable_http(
         transport = "streamable_http",
         bind_addr = %local_addr,
         http_path = %settings.path,
+        default_surface = %default_surface,
         stateful_mode = settings.stateful_mode,
         max_body_bytes = settings.max_body_bytes,
         "dbt-nova HTTP server listening"
@@ -951,6 +1015,75 @@ mod tests {
             "unexpected body: {body}"
         );
         assert!(body.contains(r#""id":1"#), "unexpected body: {body}");
+    }
+
+    #[tokio::test]
+    async fn http_transport_mounts_surface_paths_and_default_alias() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let manifest_path = fixture_manifest_path_string();
+        let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+        let dev_storage = temp_dir.path().join("dev-storage");
+        let prod_storage = temp_dir.path().join("prod-storage");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\ndefault_surface: local\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: surface-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: surface-prod\n      dir: {}\nsurfaces:\n  - name: local\n    scopes: [\"*\"]\n  - name: hosted\n    scopes: [prod]\n    default_scope: prod\n    tool_profile: agent\n",
+                dev_storage.display(),
+                prod_storage.display()
+            ),
+        )
+        .expect("write deploy file");
+
+        let port = next_test_port().await;
+        let shutdown = CancellationToken::new();
+        let mut config = http_test_config(&temp_dir, String::new(), port);
+        config.manifest_path_explicit = false;
+        config.deploy_file = deploy_path.display().to_string();
+        config.manifest_id = "dev".to_string();
+
+        let server_task = tokio::spawn(start_with_config_and_shutdown(config, shutdown.clone()));
+        let client = Client::new();
+        wait_for_http_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/readyz"),
+            reqwest::StatusCode::OK,
+            Some("ready"),
+        )
+        .await;
+
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "surface-test", "version": "1.0"}
+            }
+        });
+
+        for path in ["/mcp", "/mcp/local", "/mcp/hosted"] {
+            let response = client
+                .post(format!("http://127.0.0.1:{port}{path}"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .json(&initialize)
+                .send()
+                .await
+                .expect("initialize request");
+            assert!(
+                response.status().is_success(),
+                "{path} should accept initialize: {}",
+                response.status()
+            );
+        }
+
+        shutdown.cancel();
+        let join_result = server_task.await.expect("server task");
+        assert!(
+            join_result.is_ok(),
+            "server should shut down cleanly: {join_result:?}"
+        );
     }
 
     #[tokio::test]

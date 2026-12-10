@@ -31,7 +31,9 @@ Recommended hosted posture:
 
 - Use `DBT_NOVA_PRESET=hosted-discovery` for general-purpose hosted agent
   endpoints.
-- Keep `execute_sql` and `run_recipe` denied for discovery-only endpoints.
+- Keep `execute_sql` and `run_recipe` denied for discovery-only endpoints. When
+  using a deployment file, give the discovery surface its own `tool_profile`
+  and scope grants; hosted HTTP mounts it at `/mcp/<surface>`.
   Published container images set `DBT_NOVA_PRESET=hosted-discovery` by default.
 - Leave `DBT_NOVA_MCP_ENABLE_STORAGE_ADMIN` unset unless a trusted operator is
   intentionally pruning or cleaning storage.
