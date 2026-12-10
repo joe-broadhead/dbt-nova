@@ -12,6 +12,7 @@ pub mod nova_meta;
 pub mod params;
 pub mod responses;
 pub mod server;
+pub(crate) mod sql_policy;
 pub mod tools;
 pub mod utils;
 pub mod warehouse;
