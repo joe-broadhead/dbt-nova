@@ -41,7 +41,7 @@ fn provider_external_access_functions_are_scoped() {
 
     let snowflake = "select system$cancel_all_queries('query-id')";
     assert!(validate_sql_statement_for_provider(snowflake, "snowflake").is_err());
-    assert!(validate_sql_statement_for_provider(snowflake, "databricks").is_ok());
+    assert!(validate_sql_statement_for_provider(snowflake, "duckdb").is_ok());
 }
 
 #[test]
@@ -49,4 +49,42 @@ fn locking_reads_and_select_into_are_denied() {
     let error = validate_sql_statement_for_provider("select * into backup from orders", "generic")
         .expect_err("SELECT INTO must be denied");
     assert!(error.to_string().contains("SELECT INTO"));
+}
+
+#[test]
+fn provider_dialect_escape_rules_are_used() {
+    // BigQuery reads `'\''` as an escaped quote, so the payload is three
+    // statements; a Generic parse reads one `SELECT` and would allow the drop.
+    let error = validate_sql_statement_for_provider(
+        r"SELECT '\'' ; DROP TABLE ds.t; SELECT ' AS z -- '",
+        "bigquery",
+    )
+    .expect_err("BigQuery must deny the backslash-split payload");
+    assert!(
+        error.to_string().contains("multi-statement"),
+        "unexpected denial: {error}"
+    );
+
+    let error =
+        validate_sql_statement_for_provider("SELECT '''safe''' AS z; DROP TABLE ds.t", "bigquery")
+            .expect_err("BigQuery must deny the triple-quoted multi-statement payload");
+    assert!(
+        error.to_string().contains("multi-statement"),
+        "unexpected denial: {error}"
+    );
+}
+
+#[test]
+fn nested_dml_inside_a_select_is_denied() {
+    let error = validate_sql_statement_for_provider(
+        "select * from (delete from orders returning *) x",
+        "duckdb",
+    )
+    .expect_err("nested DELETE must be denied");
+    assert!(
+        error
+            .to_string()
+            .contains("DELETE statements are not allowed"),
+        "unexpected denial: {error}"
+    );
 }

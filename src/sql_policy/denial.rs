@@ -95,6 +95,7 @@ fn write_statement_not_allowed(f: &mut fmt::Formatter<'_>, statement: &str) -> f
         "UPDATE" => write!(f, "UPDATE statements are not allowed"),
         "CREATE" => write!(f, "CREATE statements are not allowed"),
         "ALTER" => write!(f, "ALTER statements are not allowed"),
+        "MERGE" => write!(f, "MERGE statements are not allowed"),
         _ => write!(
             f,
             "Statement type not allowed: only SELECT queries permitted"

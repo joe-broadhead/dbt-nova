@@ -22,7 +22,9 @@ use std::ops::ControlFlow;
 use sqlparser::ast::{
     Expr, ObjectName, Query, SetExpr, Statement, TableFactor, UtilityOption, Value, Visit, Visitor,
 };
-use sqlparser::dialect::{GenericDialect, SnowflakeDialect};
+use sqlparser::dialect::{
+    BigQueryDialect, DatabricksDialect, DuckDbDialect, GenericDialect, SnowflakeDialect,
+};
 use sqlparser::parser::Parser;
 
 use crate::error::{DbtNovaError, Result};
@@ -70,15 +72,24 @@ impl ProviderKind {
         }
     }
 
+    /// Parse `statement` with the dialect the provider actually executes.
+    ///
+    /// The dialect changes both the escape rules and the accepted grammar, so
+    /// the same text can be one `SELECT` under [`GenericDialect`] and several
+    /// statements, or a parse failure, under the provider dialect. `BigQuery`
+    /// enables backslash and triple-quoted string literals; `Databricks` and
+    /// `DuckDB` carry their own identifier and interval rules. Parsing with the
+    /// provider dialect keeps the one-statement rule honest.
     fn parse(
         self,
         statement: &str,
     ) -> std::result::Result<Vec<Statement>, sqlparser::parser::ParserError> {
         match self {
+            Self::BigQuery => Parser::parse_sql(&BigQueryDialect, statement),
+            Self::Databricks => Parser::parse_sql(&DatabricksDialect, statement),
+            Self::DuckDb => Parser::parse_sql(&DuckDbDialect, statement),
             Self::Snowflake => Parser::parse_sql(&SnowflakeDialect {}, statement),
-            Self::Databricks | Self::BigQuery | Self::DuckDb | Self::Generic => {
-                Parser::parse_sql(&GenericDialect {}, statement)
-            }
+            Self::Generic => Parser::parse_sql(&GenericDialect {}, statement),
         }
     }
 
@@ -164,6 +175,7 @@ fn validate_statement(statement: &Statement) -> Result<()> {
         Statement::Truncate { .. } => Err(deny_statement("TRUNCATE")),
         Statement::Insert { .. } => Err(deny_statement("INSERT")),
         Statement::Update { .. } => Err(deny_statement("UPDATE")),
+        Statement::Merge { .. } => Err(deny_statement("MERGE")),
         Statement::CreateTable { .. } | Statement::CreateView { .. } => {
             Err(deny_statement("CREATE"))
         }
@@ -223,12 +235,34 @@ fn validate_set_expr_is_read_only(set_expr: &SetExpr) -> Result<()> {
         }
         SetExpr::Values(_) | SetExpr::Table(_) => Ok(()),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
-            Err(ReadOnlyDenial::StatementNotAllowed {
-                statement: "UNKNOWN",
-            }
-            .into_error())
+            Err(set_expr_dml_denial(set_expr).into_error())
         }
     }
+}
+
+/// Map a data-modifying [`SetExpr`] to its typed denial.
+///
+/// A `SetExpr` can only hold DML when the statement nests it, for example in a
+/// derived table, an `IN` subquery, or a CTE body. Such a statement is not
+/// read-only even though its top-level statement is a `SELECT`. The fallback
+/// name keeps the denial typed if `sqlparser` grows another mutating variant.
+fn set_expr_dml_denial(set_expr: &SetExpr) -> ReadOnlyDenial {
+    let statement = match set_expr {
+        SetExpr::Insert(_) => "INSERT",
+        SetExpr::Update(_) => "UPDATE",
+        SetExpr::Delete(_) => "DELETE",
+        SetExpr::Merge(_) => "MERGE",
+        _ => "UNKNOWN",
+    };
+    ReadOnlyDenial::StatementNotAllowed { statement }
+}
+
+fn set_expr_is_dml(set_expr: &SetExpr) -> bool {
+    // The visitor cannot match a `Box<SetExpr>` body by pattern directly.
+    matches!(
+        set_expr,
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+    )
 }
 
 fn validate_tree(statement: &Statement, kind: ProviderKind) -> Result<()> {
@@ -255,6 +289,18 @@ impl Visitor for PolicyVisitor {
             return ControlFlow::Break(Box::new(ReadOnlyDenial::LockingRead {
                 clause: lock.lock_type.to_string(),
             }));
+        }
+        if let SetExpr::Select(select) = query.body.as_ref()
+            && select.into.is_some()
+        {
+            return ControlFlow::Break(Box::new(ReadOnlyDenial::SelectInto));
+        }
+        // `pre_visit_query` runs for the top-level query and for every nested
+        // query: derived tables, `IN` subqueries, scalar subqueries, and CTE
+        // bodies. Denying a data-modifying body here closes the shapes that the
+        // top-level statement match cannot see.
+        if set_expr_is_dml(&query.body) {
+            return ControlFlow::Break(Box::new(set_expr_dml_denial(&query.body)));
         }
         ControlFlow::Continue(())
     }
@@ -406,12 +452,29 @@ mod tests {
         );
     }
 
+    /// Pin the whole denial message to one typed reason.
+    ///
+    /// A parse failure is a denial too, so a test that only asserts "an error"
+    /// cannot tell a policy decision from a syntax accident. New rules use this
+    /// helper so a regression fails on the reason, not just on the outcome.
+    fn assert_denied_exactly(sql: &str, provider: &str, denial: &ReadOnlyDenial) {
+        let expected = denial.clone().into_error().to_string();
+        let error =
+            validate_sql(sql, provider).expect_err(&format!("expected {provider} to deny {sql}"));
+        assert_eq!(
+            error.to_string(),
+            expected,
+            "unexpected denial for {provider}: {sql}"
+        );
+    }
+
     #[test]
     fn allows_read_only_query_matrix_for_every_provider() {
         let cases = [
             "select * from orders",
             "explain select * from orders",
-            "with recent as (select * from orders where order_date >= current_date - interval '7 days') select * from recent",
+            // The qualifier form is the one BigQuery and Databricks accept.
+            "with recent as (select * from orders where order_date >= current_date - interval 7 days) select * from recent",
             "select * from orders o join customers c on o.customer_id = c.customer_id",
             "select * from (select customer_id, count(*) as order_count from orders group by customer_id) counts where order_count > 1",
             "values (1), (2)",
@@ -444,6 +507,33 @@ mod tests {
         for provider in PROVIDERS {
             assert_denied("select 1; select 2", provider, "multi-statement");
         }
+    }
+
+    #[test]
+    fn denies_bigquery_backslash_escape_multi_statement_payload() {
+        // BigQuery enables backslash escapes in string literals, so `'\''` ends
+        // the literal and the remainder of the payload becomes separate
+        // statements. GenericDialect reads the backslash literally and sees one
+        // `SELECT`, which is why the statement must be parsed with the dialect
+        // the provider executes.
+        let payload = r"SELECT '\'' ; DROP TABLE ds.t; SELECT ' AS z -- '";
+        assert_denied_exactly(payload, "bigquery", &ReadOnlyDenial::MultiStatement);
+        // Snowflake enables the same escape rule and keeps its own dialect.
+        assert_denied_exactly(payload, "snowflake", &ReadOnlyDenial::MultiStatement);
+    }
+
+    #[test]
+    fn denies_bigquery_triple_quoted_multi_statement_payload() {
+        assert_denied_exactly(
+            "SELECT '''safe''' AS z; DROP TABLE ds.t",
+            "bigquery",
+            &ReadOnlyDenial::MultiStatement,
+        );
+        // Triple-quoted literals are valid BigQuery syntax, so the denial above
+        // is about the second statement and not about the quoting.
+        assert_allowed("SELECT '''safe''' AS z", "bigquery");
+        // A semicolon inside a triple-quoted literal stays inside one statement.
+        assert_allowed("SELECT '''a; DROP TABLE ds.t''' AS z", "bigquery");
     }
 
     #[test]
@@ -518,6 +608,53 @@ mod tests {
             "generic",
             "SELECT INTO",
         );
+    }
+
+    #[test]
+    fn denies_nested_select_into() {
+        for provider in PROVIDERS {
+            assert_denied_exactly(
+                "select * from (select * into backup_orders from orders) x",
+                provider,
+                &ReadOnlyDenial::SelectInto,
+            );
+        }
+    }
+
+    #[test]
+    fn denies_nested_dml_in_derived_tables_subqueries_and_ctes() {
+        // Each payload parses as one `SELECT` statement whose derived table,
+        // scalar subquery, `IN` subquery, or CTE body mutates data. The
+        // top-level statement match cannot see them, so the AST walk must.
+        let cases = [
+            ("select * from (delete from orders returning *) x", "DELETE"),
+            (
+                "select * from (with d as (delete from orders returning *) select * from d) x",
+                "DELETE",
+            ),
+            (
+                "select (with d as (insert into orders values (1) returning 1) select 1)",
+                "INSERT",
+            ),
+            (
+                "select * from orders where customer_id in (with d as (delete from orders returning customer_id) select customer_id from d)",
+                "DELETE",
+            ),
+            (
+                "select * from (merge into orders using staging on orders.id = staging.id when matched then delete) x",
+                "MERGE",
+            ),
+        ];
+
+        for provider in PROVIDERS {
+            for (sql, statement) in cases {
+                assert_denied_exactly(
+                    sql,
+                    provider,
+                    &ReadOnlyDenial::StatementNotAllowed { statement },
+                );
+            }
+        }
     }
 
     #[test]
@@ -600,7 +737,9 @@ mod tests {
             );
         }
 
-        assert_allowed("select system$cancel_all_queries('query-id')", "databricks");
+        // The rule is provider-scoped: another provider that parses the name
+        // does not deny it.
+        assert_allowed("select system$cancel_all_queries('query-id')", "duckdb");
     }
 
     #[test]
