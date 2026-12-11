@@ -1607,7 +1607,7 @@ mod tests {
         let read = read_tool_trace_file(trace.path());
 
         assert!(!read.missing);
-        assert!(read.rows.is_empty());
+        assert_eq!(read.rows.len(), 0);
         assert!(
             read.read_error
                 .as_deref()
@@ -1669,7 +1669,7 @@ mod tests {
 
         let read = read_tool_trace_file(&trace_path);
         assert_eq!(read.rows.len(), 16);
-        assert!(read.parse_warnings.is_empty());
+        assert_eq!(read.parse_warnings.len(), 0);
     }
 
     #[test]

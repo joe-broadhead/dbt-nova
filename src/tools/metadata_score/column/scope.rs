@@ -10,7 +10,7 @@ use crate::tools::metadata_score::helpers::{average_score, grade_from_score};
 use crate::tools::metadata_score::metadata_score_scoring_contract;
 
 impl ManifestSearch {
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub(crate) async fn score_column_scope(
         &self,
         params: &GetMetadataScoreParams,

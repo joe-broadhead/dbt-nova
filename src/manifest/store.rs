@@ -224,7 +224,7 @@ impl EntityStore {
     ///
     /// # Errors
     /// Returns an error if the entity data cannot be read or decoded.
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn get(&self, unique_id: &str) -> Result<Option<Entity>> {
         self.get_internal(unique_id)
     }

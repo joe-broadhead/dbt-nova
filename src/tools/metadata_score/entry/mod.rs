@@ -36,7 +36,7 @@ impl ManifestSearch {
         }
     }
 
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn score_entity_scope(
         &self,
         params: &GetMetadataScoreParams,
@@ -80,7 +80,7 @@ impl ManifestSearch {
         Ok(serde_json::to_value(SuccessResponse::new(response, 1))?)
     }
 
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn score_project_scope(
         &self,
         params: &GetMetadataScoreParams,

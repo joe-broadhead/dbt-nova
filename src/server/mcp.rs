@@ -69,6 +69,7 @@ pub struct DbtNovaServer {
     sql_concurrency: Arc<OnceLock<Option<Arc<ConcurrencyLimiter>>>>,
 }
 
+#[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DbtNovaServer {
     fn get_info(&self) -> ServerInfo {
