@@ -17,7 +17,10 @@ This page documents practical limits and edge cases to consider in production.
 ## SQL execution
 
 - `execute_sql` uses the configured SQL provider (Databricks by default).
-- SQL validation blocks destructive statements (DROP/DELETE/UPDATE/INSERT/ALTER/CREATE).
+- SQL validation blocks destructive statements (DROP/DELETE/UPDATE/INSERT/ALTER/CREATE),
+  multi-statement requests, `SELECT INTO`, `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`,
+  locking reads, and provider system or external-access functions. Unknown
+  user-defined functions are not inspected; provider ACLs remain authoritative.
 - Parameterized queries are supported, but only for providers that implement them.
 - Snowflake provider uses the Snowflake SQL API. Multi-statement execution is not
   supported, key-pair auth currently requires an unencrypted RSA PEM key and
