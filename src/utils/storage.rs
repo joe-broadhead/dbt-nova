@@ -133,6 +133,7 @@ mod tests {
 
     use super::{IN_USE_LOCK_FILENAME, dir_in_use, prune_dirs};
 
+    #[allow(deprecated)]
     fn set_dir_modified(path: &Path, age: Duration) {
         let modified = SystemTime::now()
             .checked_sub(age)
