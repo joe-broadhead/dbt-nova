@@ -281,26 +281,27 @@ fn open_connection(config: &DuckDbConfig) -> Result<Connection> {
     let connection = Connection::open_with_flags(&config.path, open_config)
         .map_err(|err| duckdb_runtime_error(format!("failed to open database: {err}")))?;
 
-    if config.allow_external_access {
-        if let Some(file_search_path) = &config.file_search_path {
-            let allowed_directories = sql_string_array_literal(&[file_search_path.as_str()]);
-            let statement = format!(
-                "SET allowed_directories = {allowed_directories}; SET file_search_path = {}",
-                sql_string_literal(file_search_path)
-            );
-            connection.execute_batch(&statement).map_err(|err| {
-                duckdb_runtime_error(format!(
-                    "failed to apply DBT_NOVA_DUCKDB_FILE_SEARCH_PATH external-access bounds: {err}"
-                ))
-            })?;
-        }
-    } else {
-        connection
-            .execute_batch("SET enable_external_access = false")
-            .map_err(|err| {
-                duckdb_runtime_error(format!("failed to disable DuckDB external access: {err}"))
-            })?;
+    if config.allow_external_access
+        && let Some(file_search_path) = &config.file_search_path
+    {
+        let allowed_directories = sql_string_array_literal(&[file_search_path.as_str()]);
+        let statement = format!(
+            "SET allowed_directories = {allowed_directories}; SET file_search_path = {}",
+            sql_string_literal(file_search_path)
+        );
+        connection.execute_batch(&statement).map_err(|err| {
+            duckdb_runtime_error(format!(
+                "failed to apply DBT_NOVA_DUCKDB_FILE_SEARCH_PATH external-access bounds: {err}"
+            ))
+        })?;
     }
+    // Keep external access disabled at the connection level. `allowed_directories`
+    // was set above; DuckDB applies that allowlist while external access is off.
+    connection
+        .execute_batch("SET enable_external_access = false")
+        .map_err(|err| {
+            duckdb_runtime_error(format!("failed to disable DuckDB external access: {err}"))
+        })?;
 
     connection
         .execute_batch("SET lock_configuration = true")

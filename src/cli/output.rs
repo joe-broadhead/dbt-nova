@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 use crate::error::DbtNovaError;
-use crate::responses::{ApiContract, response_api_contract};
+use crate::responses::{ApiContract, ManifestIdentity, response_api_contract};
 
 #[derive(Debug, Serialize)]
 pub struct CliMeta {
@@ -37,6 +37,8 @@ where
     T: Serialize,
 {
     pub api: ApiContract,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ManifestIdentity>,
     pub command: String,
     pub status: &'static str,
     pub data: Option<T>,
@@ -52,6 +54,7 @@ where
     pub fn success(command: impl Into<String>, data: T, elapsed_ms: u128) -> Self {
         Self {
             api: response_api_contract(),
+            manifest: None,
             command: command.into(),
             status: "success",
             data: Some(data),
@@ -69,12 +72,20 @@ where
     ) -> Self {
         Self {
             api: response_api_contract(),
+            manifest: None,
             command: command.into(),
             status: "success",
             data: Some(data),
             meta: CliMeta::new(elapsed_ms).with_tool_response(tool_response),
             error: None,
         }
+    }
+
+    /// Attach the manifest scope identity that produced this response.
+    #[must_use]
+    pub fn with_manifest(mut self, identity: ManifestIdentity) -> Self {
+        self.manifest = Some(identity);
+        self
     }
 }
 
@@ -86,6 +97,7 @@ pub fn error_envelope(
 ) -> CliEnvelope<JsonValue> {
     CliEnvelope {
         api: response_api_contract(),
+        manifest: None,
         command: command.into(),
         status: "error",
         data: None,
@@ -142,6 +154,20 @@ mod tests {
                 .and_then(|meta| meta.get("api"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn success_envelope_includes_manifest_identity_when_present() {
+        let identity = crate::responses::ManifestIdentity {
+            manifest_id: "analytics_dev".to_string(),
+            surface: "local".to_string(),
+            storage_instance_id: "analytics-dev".to_string(),
+        };
+        let envelope = CliEnvelope::success("test command", serde_json::json!({"ok": true}), 7)
+            .with_manifest(identity);
+        let payload = serde_json::to_value(envelope).expect("serialize envelope");
+        assert_eq!(payload["manifest"]["manifest_id"], "analytics_dev");
+        assert_eq!(payload["manifest"]["surface"], "local");
     }
 
     #[test]

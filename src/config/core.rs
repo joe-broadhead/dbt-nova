@@ -353,6 +353,10 @@ pub struct DbtNovaConfig {
     pub manifest_uri: String,
     /// Optional manifest cache directory (defaults under storage root)
     pub manifest_cache_dir: String,
+    /// Stable manifest scope id for this configuration.
+    pub manifest_id: String,
+    /// Deployment file path when this scope came from nova.deploy.yaml.
+    pub deploy_file: String,
     /// Default recipe directory (relative to manifest directory when relative path is provided)
     pub recipes_dir: String,
     /// Seconds to keep cached manifest before refreshing (0 = never refresh)
@@ -477,6 +481,10 @@ pub struct DbtNovaConfig {
     pub sql_max_queue: usize,
     /// Max milliseconds to wait for a SQL execution slot (0 disables timeout)
     pub sql_queue_timeout_ms: u64,
+    /// Maximum number of manifest scopes kept resident in memory (0 = unlimited).
+    pub scope_max_resident: usize,
+    /// Idle seconds before a resident scope can be evicted (0 = disabled).
+    pub scope_idle_ttl_secs: u64,
     /// Max number of entities to cache in memory (0 disables cache)
     pub entity_cache_size: usize,
     /// Max number of entities allowed in a single `batch_get_entities` call (0 disables limit)
@@ -520,6 +528,8 @@ impl Default for DbtNovaConfig {
             catalog_path: String::new(),
             manifest_uri: String::new(),
             manifest_cache_dir: String::new(),
+            manifest_id: "default".to_string(),
+            deploy_file: String::new(),
             recipes_dir: "analyses/recipes".to_string(),
             manifest_refresh_secs: 300,
             manifest_max_bytes: 256 * 1024 * 1024, // 256 MiB
@@ -582,6 +592,8 @@ impl Default for DbtNovaConfig {
             sql_max_concurrent: 10,
             sql_max_queue: 20,
             sql_queue_timeout_ms: 30_000,
+            scope_max_resident: 1,
+            scope_idle_ttl_secs: 900,
             entity_cache_size: 1000,
             batch_get_max_items: 5_000,
             lineage_max_depth: 200,
@@ -1156,6 +1168,8 @@ impl DbtNovaConfig {
         set_string("DBT_NOVA_CATALOG_PATH", &mut self.catalog_path);
         set_string("DBT_NOVA_MANIFEST_URI", &mut self.manifest_uri);
         set_string("DBT_NOVA_MANIFEST_CACHE_DIR", &mut self.manifest_cache_dir);
+        set_string("DBT_NOVA_MANIFEST_ID", &mut self.manifest_id);
+        set_string("DBT_NOVA_DEPLOY_FILE", &mut self.deploy_file);
         if let Some(v) = parse_u64("DBT_NOVA_MANIFEST_REFRESH_SECS") {
             self.manifest_refresh_secs = v;
         }
@@ -1495,6 +1509,12 @@ impl DbtNovaConfig {
         }
         if let Some(v) = parse_u64("DBT_NOVA_SQL_QUEUE_TIMEOUT_MS") {
             self.sql_queue_timeout_ms = v;
+        }
+        if let Some(v) = parse_usize("DBT_NOVA_SCOPE_MAX_RESIDENT") {
+            self.scope_max_resident = v;
+        }
+        if let Some(v) = parse_u64("DBT_NOVA_SCOPE_IDLE_TTL_SECS") {
+            self.scope_idle_ttl_secs = v;
         }
     }
 

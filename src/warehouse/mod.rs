@@ -179,6 +179,7 @@ pub fn sql_read_only_snapshot(config: &DbtNovaConfig) -> Option<JsonValue> {
     let capability = provider.read_only_capability(config);
     Some(serde_json::json!({
         "provider": provider.name(),
+        "manifest_id": config.manifest_id,
         "read_only": {
             "posture": capability.posture.as_str(),
             "statement_policy": crate::sql_policy::STATEMENT_POLICY_VERSION,

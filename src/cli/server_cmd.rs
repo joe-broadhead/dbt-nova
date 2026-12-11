@@ -25,6 +25,7 @@ use crate::config::{DbtNovaConfig, HostedAuthMode, ServerTransport};
 use crate::error::{DbtNovaError, Result};
 use crate::manifest::bootstrap::prepare_runtime_config;
 use crate::manifest::search::ManifestSearchHandle;
+use crate::scope::ScopeManager;
 use crate::server::correlation::correlate_http_request;
 use crate::server::health::build_manifest_health_payload;
 use crate::server::identity::{HostedIdentityVerifier, verify_hosted_identity_request};
@@ -49,7 +50,8 @@ struct HttpServerSettings {
 
 #[derive(Clone)]
 struct HostedProbeState {
-    searcher: ManifestSearchHandle,
+    scopes: Arc<ScopeManager>,
+    surface: Arc<crate::deploy::SurfacePolicy>,
     metrics: Arc<ToolMetricsStore>,
     metrics_enabled: bool,
 }
@@ -154,10 +156,33 @@ fn apply_start_args(
     config
 }
 
+struct ServerSet {
+    surfaces: Vec<(Arc<crate::deploy::SurfacePolicy>, DbtNovaServer)>,
+    default_surface: String,
+    default_server: DbtNovaServer,
+    scopes: Arc<ScopeManager>,
+    default_surface_policy: Arc<crate::deploy::SurfacePolicy>,
+}
+
 async fn start_with_config_and_shutdown(
     mut config: DbtNovaConfig,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let deploy_plan = crate::deploy::load_deploy_plan(&config)?;
+    if let Some(plan) = &deploy_plan {
+        config = plan
+            .scopes
+            .get(&plan.default_scope)
+            .ok_or_else(|| {
+                DbtNovaError::InvalidParams(format!(
+                    "active scope '{}' is not present in the deployment plan",
+                    plan.default_scope
+                ))
+            })?
+            .config
+            .clone();
+    }
+
     let _bootstrap_resolution = prepare_runtime_config(&mut config)?;
     info!("dbt-nova starting");
     if config.manifest_uri.trim().is_empty() {
@@ -180,32 +205,118 @@ async fn start_with_config_and_shutdown(
     } else {
         None
     };
-    let exposed_tools = config.resolved_mcp_tool_names();
-    let searcher = ManifestSearchHandle::spawn(config);
-    let ready_handle = searcher.clone();
-    tokio::spawn(async move {
-        match ready_handle.wait_ready().await {
-            Ok(loaded) => {
-                info!(entity_count = loaded.entity_count(), "manifest loaded");
-            }
-            Err(err) => {
-                error!(error = %err, "manifest load failed");
-            }
-        }
-    });
 
-    let server = DbtNovaServer::new_with_exposed_tools(searcher.clone(), &exposed_tools);
+    let server_set = build_server_set(&config, deploy_plan).await?;
     match transport {
-        ServerTransport::Stdio => serve_stdio(server, shutdown).await,
+        ServerTransport::Stdio => serve_stdio(server_set.default_server, shutdown).await,
         ServerTransport::StreamableHttp => {
             serve_streamable_http(
-                server,
-                searcher,
+                server_set,
                 http_settings.expect("HTTP settings are initialized for streamable HTTP"),
                 shutdown,
             )
             .await
         }
+    }
+}
+
+async fn build_server_set(
+    config: &DbtNovaConfig,
+    deploy_plan: Option<crate::deploy::DeployPlan>,
+) -> Result<ServerSet> {
+    if let Some(plan) = deploy_plan {
+        let default_surface = plan.default_surface.clone();
+        let surfaces_decl = plan.surfaces.clone();
+        let scopes = Arc::new(ScopeManager::from_plan(plan));
+        let runtime = crate::server::mcp::DbtNovaRuntime::new();
+        let mut surfaces = Vec::with_capacity(surfaces_decl.len());
+        for surface in surfaces_decl {
+            let surface = Arc::new(surface);
+            let exposed_tools = surface_tool_names(config, &surface);
+            let server = DbtNovaServer::new_with_scopes_shared(
+                Arc::clone(&scopes),
+                Arc::clone(&surface),
+                &exposed_tools,
+                runtime.clone(),
+            );
+            surfaces.push((surface, server));
+        }
+        let default = surfaces
+            .iter()
+            .find(|(surface, _)| surface.name == default_surface)
+            .ok_or_else(|| {
+                DbtNovaError::InvalidParams(format!(
+                    "default surface '{default_surface}' is not present in the deployment plan"
+                ))
+            })?;
+        let probe = scopes.preload_for_surface(&default.0, None).await?;
+        let ready_handle = probe.clone();
+        let manifest_id = config.manifest_id.clone();
+        tokio::spawn(async move {
+            match ready_handle.wait_ready().await {
+                Ok(loaded) => {
+                    info!(
+                        manifest_id = manifest_id,
+                        entity_count = loaded.entity_count(),
+                        "manifest loaded"
+                    );
+                }
+                Err(err) => {
+                    error!(manifest_id = manifest_id, error = %err, "manifest load failed");
+                }
+            }
+        });
+        let default_surface_policy = Arc::clone(&default.0);
+        Ok(ServerSet {
+            default_server: default.1.clone(),
+            surfaces,
+            default_surface,
+            scopes,
+            default_surface_policy,
+        })
+    } else {
+        let exposed_tools = config.resolved_mcp_tool_names();
+        let probe = ManifestSearchHandle::spawn(config.clone());
+        let ready_handle = probe.clone();
+        tokio::spawn(async move {
+            match ready_handle.wait_ready().await {
+                Ok(loaded) => {
+                    info!(entity_count = loaded.entity_count(), "manifest loaded");
+                }
+                Err(err) => {
+                    error!(error = %err, "manifest load failed");
+                }
+            }
+        });
+        let surface = Arc::new(crate::deploy::SurfacePolicy::legacy());
+        let server = DbtNovaServer::new_with_exposed_tools(probe.clone(), &exposed_tools);
+        let scopes = Arc::new(ScopeManager::legacy(probe));
+        Ok(ServerSet {
+            surfaces: vec![(Arc::clone(&surface), server.clone())],
+            default_surface: "local".to_string(),
+            default_server: server,
+            scopes,
+            default_surface_policy: surface,
+        })
+    }
+}
+
+fn surface_tool_names(
+    config: &DbtNovaConfig,
+    surface: &crate::deploy::SurfacePolicy,
+) -> std::collections::BTreeSet<String> {
+    let process_tools = config.resolved_mcp_tool_names();
+    match &surface.tool_profile {
+        Some(profile) => {
+            let profile_tools = crate::tools::catalog::mcp_tool_profile_names(profile)
+                .unwrap_or(&crate::tools::catalog::MCP_TOOL_NAMES);
+            profile_tools
+                .iter()
+                .filter(|name| process_tools.contains(**name))
+                .map(|name| (*name).to_string())
+                .collect()
+        }
+        None => process_tools,
     }
 }
 
@@ -263,12 +374,23 @@ async fn serve_stdio(server: DbtNovaServer, shutdown: CancellationToken) -> Resu
     Ok(())
 }
 
+// One function owns the per-surface router: the mounts, the session managers,
+// and the shutdown race share too much state to split without threading it
+// through. Keep it in one place and keep the body readable.
+#[allow(clippy::too_many_lines)]
 async fn serve_streamable_http(
-    server: DbtNovaServer,
-    searcher: ManifestSearchHandle,
+    server_set: ServerSet,
     settings: HttpServerSettings,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let ServerSet {
+        surfaces,
+        default_surface,
+        default_server,
+        scopes,
+        default_surface_policy,
+    } = server_set;
+
     let mut transport_config = StreamableHttpServerConfig::default();
     transport_config.stateful_mode = settings.stateful_mode;
     transport_config.sse_keep_alive = secs_to_option(settings.sse_keep_alive_secs);
@@ -280,28 +402,48 @@ async fn serve_streamable_http(
         }
     }
 
-    let metrics = server.tool_metrics();
-    let service: StreamableHttpService<DbtNovaServer, LocalSessionManager> =
-        StreamableHttpService::new(
+    let metrics = default_server.tool_metrics();
+    let service_config = transport_config.clone();
+    let make_service = move |server: DbtNovaServer| {
+        StreamableHttpService::<DbtNovaServer, LocalSessionManager>::new(
             move || Ok::<DbtNovaServer, io::Error>(server.clone()),
             std::sync::Arc::default(),
-            transport_config,
-        );
+            service_config.clone(),
+        )
+    };
 
     let base_app = Router::new()
         .route("/healthz", get(http_liveness))
         .route("/readyz", get(http_readiness))
         .route("/metrics", get(http_metrics))
         .with_state(HostedProbeState {
-            searcher,
+            scopes,
+            surface: default_surface_policy,
             metrics,
             metrics_enabled: settings.metrics_enabled,
         });
 
-    let app = if settings.path == "/" {
-        base_app.fallback_service(service)
+    let base_path = settings.path.trim_end_matches('/').to_string();
+    let mut app = base_app;
+    for (surface, server) in surfaces {
+        let path = if base_path.is_empty() {
+            format!("/{}", surface.name)
+        } else {
+            format!("{base_path}/{}", surface.name)
+        };
+        info!(
+            surface = %surface.name,
+            path = %path,
+            "hosted MCP surface mounted"
+        );
+        app = app.nest_service(&path, make_service(server));
+    }
+
+    let default_service = make_service(default_server);
+    app = if base_path.is_empty() {
+        app.fallback_service(default_service)
     } else {
-        base_app.nest_service(settings.path.as_str(), service)
+        app.route_service(&base_path, default_service)
     };
     let app = if settings.max_body_bytes > 0 {
         app.layer(RequestBodyLimitLayer::new(settings.max_body_bytes))
@@ -334,6 +476,7 @@ async fn serve_streamable_http(
         transport = "streamable_http",
         bind_addr = %local_addr,
         http_path = %settings.path,
+        default_surface = %default_surface,
         stateful_mode = settings.stateful_mode,
         max_body_bytes = settings.max_body_bytes,
         "dbt-nova HTTP server listening"
@@ -358,16 +501,53 @@ async fn http_liveness() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+async fn default_scope_readiness(state: &HostedProbeState) -> (bool, serde_json::Value) {
+    let default_id = &state.surface.default_manifest_id;
+    let views = state.scopes.views().await;
+    let view = views.iter().find(|view| &view.manifest_id == default_id);
+    let handle = match state.scopes.existing_handle(default_id).await {
+        Some(handle) => Some(handle),
+        None => match view.map(|view| view.status) {
+            // Pinned scopes cannot thrash. A failed or configured readiness
+            // scope may retry after the failure backoff; probes never load a
+            // non-pinned working scope.
+            Some("failed" | "configured") | None => state
+                .scopes
+                .preload_for_surface(&state.surface, None)
+                .await
+                .ok(),
+            _ => None,
+        },
+    };
+    let snapshot = match handle {
+        Some(handle) => Some(build_manifest_health_payload(&handle).await),
+        None => None,
+    };
+    let ready = snapshot.as_ref().map_or_else(
+        || view.is_some_and(|view| view.status == "resident"),
+        |snapshot| snapshot.ready_for_traffic,
+    );
+    let payload = match snapshot {
+        Some(snapshot) => snapshot.payload,
+        None => serde_json::json!({
+            "status": view.map_or("unavailable", |view| view.status),
+            "manifest_id": default_id,
+            "ready_for_traffic": false,
+        }),
+    };
+    (ready, payload)
+}
+
 async fn http_readiness(
     State(state): State<HostedProbeState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let snapshot = build_manifest_health_payload(&state.searcher).await;
-    let status = if snapshot.ready_for_traffic {
+    let (ready, payload) = default_scope_readiness(&state).await;
+    let status = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(snapshot.payload))
+    (status, Json(payload))
 }
 
 async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
@@ -379,8 +559,8 @@ async fn http_metrics(State(state): State<HostedProbeState>) -> Response {
         )
             .into_response();
     }
-    let snapshot = build_manifest_health_payload(&state.searcher).await;
-    let body = state.metrics.prometheus_text(snapshot.ready_for_traffic);
+    let (ready, _) = default_scope_readiness(&state).await;
+    let body = state.metrics.prometheus_text(ready);
     (
         StatusCode::OK,
         [(
@@ -437,7 +617,7 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use reqwest::Client;
@@ -448,6 +628,7 @@ mod tests {
 
     use super::{
         HttpServerSettings, apply_start_args, build_start_config, start_with_config_and_shutdown,
+        surface_tool_names,
     };
     use crate::cli::args::{ServerStartArgs, ServerTransportArg};
     use crate::config::{
@@ -702,6 +883,102 @@ mod tests {
         assert_eq!(config.http_path, "/mcp");
     }
 
+    #[tokio::test]
+    async fn http_probes_do_not_start_scope_loads() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let manifest_path = fixture_manifest_path_string();
+        let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-prod\n      dir: {}\n  - manifest_id: staging\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: probe-staging\n      dir: {}\n",
+                temp_dir.path().join("dev-storage").display(),
+                temp_dir.path().join("prod-storage").display(),
+                temp_dir.path().join("staging-storage").display()
+            ),
+        )
+        .expect("write deploy file");
+
+        let mut base = DbtNovaConfig {
+            manifest_path: String::new(),
+            deploy_file: deploy_path.display().to_string(),
+            ..DbtNovaConfig::default()
+        };
+        base.search.enable_vector_search = false;
+        base.search.enable_sparse_search = false;
+        base.search.enable_reranker = false;
+        let plan = crate::deploy::DeployPlan::load(&deploy_path, &base, None).expect("plan");
+        let surface = Arc::new(plan.surface(None).cloned().expect("default surface"));
+        let scopes = Arc::new(crate::scope::ScopeManager::from_plan(plan));
+        let handle = scopes
+            .preload_for_surface(&surface, None)
+            .await
+            .expect("preload");
+        handle.wait_ready().await.expect("ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(scopes.stats().await.resident_count, 1);
+
+        let metrics = Arc::new(crate::utils::ToolMetricsStore::default());
+        for _ in 0..5 {
+            let state = axum::extract::State(super::HostedProbeState {
+                scopes: Arc::clone(&scopes),
+                surface: Arc::clone(&surface),
+                metrics: Arc::clone(&metrics),
+                metrics_enabled: true,
+            });
+            let (status, body) = super::http_readiness(state.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "body: {body:?}");
+            let _ = super::http_metrics(state).await;
+        }
+        // Fill the pool past capacity and verify the default scope stays
+        // resident, so readiness does not flap or gate the pod out.
+        scopes
+            .acquire_for_surface(&surface, Some("prod"))
+            .await
+            .expect("prod load");
+        scopes
+            .acquire_for_surface(&surface, Some("staging"))
+            .await
+            .expect("staging load");
+        let state = axum::extract::State(super::HostedProbeState {
+            scopes: Arc::clone(&scopes),
+            surface: Arc::clone(&surface),
+            metrics: Arc::clone(&metrics),
+            metrics_enabled: true,
+        });
+        let (status, _) = super::http_readiness(state).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let probe_stats = scopes.stats().await;
+        assert_eq!(probe_stats.loading_count, 0);
+        assert!(
+            scopes
+                .existing_handle(&surface.default_manifest_id)
+                .await
+                .is_some(),
+            "the default scope must stay resident"
+        );
+    }
+
+    #[test]
+    fn surface_tool_profile_intersects_process_allowlist() {
+        let config = DbtNovaConfig {
+            tool_allowlist: "search,execute_sql".to_string(),
+            ..Default::default()
+        };
+        let surface = crate::deploy::SurfacePolicy {
+            name: "hosted".to_string(),
+            scopes: crate::deploy::SurfaceScopes::All,
+            default_manifest_id: "default".to_string(),
+            tool_profile: Some("agent".to_string()),
+        };
+        let names = surface_tool_names(&config, &surface);
+        assert!(names.contains("search"));
+        assert!(
+            !names.contains("execute_sql"),
+            "surface profile must narrow the process allowlist"
+        );
+    }
+
     #[test]
     fn http_settings_parse_additional_allowed_hosts() {
         let config = DbtNovaConfig {
@@ -891,6 +1168,75 @@ mod tests {
             "unexpected body: {body}"
         );
         assert!(body.contains(r#""id":1"#), "unexpected body: {body}");
+    }
+
+    #[tokio::test]
+    async fn http_transport_mounts_surface_paths_and_default_alias() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let manifest_path = fixture_manifest_path_string();
+        let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+        let dev_storage = temp_dir.path().join("dev-storage");
+        let prod_storage = temp_dir.path().join("prod-storage");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\ndefault_surface: local\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: surface-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: surface-prod\n      dir: {}\nsurfaces:\n  - name: local\n    scopes: [\"*\"]\n  - name: hosted\n    scopes: [prod]\n    default_scope: prod\n    tool_profile: agent\n",
+                dev_storage.display(),
+                prod_storage.display()
+            ),
+        )
+        .expect("write deploy file");
+
+        let port = next_test_port().await;
+        let shutdown = CancellationToken::new();
+        let mut config = http_test_config(&temp_dir, String::new(), port);
+        config.manifest_path_explicit = false;
+        config.deploy_file = deploy_path.display().to_string();
+        config.manifest_id = "dev".to_string();
+
+        let server_task = tokio::spawn(start_with_config_and_shutdown(config, shutdown.clone()));
+        let client = Client::new();
+        wait_for_http_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/readyz"),
+            reqwest::StatusCode::OK,
+            Some("ready"),
+        )
+        .await;
+
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "surface-test", "version": "1.0"}
+            }
+        });
+
+        for path in ["/mcp", "/mcp/local", "/mcp/hosted"] {
+            let response = client
+                .post(format!("http://127.0.0.1:{port}{path}"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .json(&initialize)
+                .send()
+                .await
+                .expect("initialize request");
+            assert!(
+                response.status().is_success(),
+                "{path} should accept initialize: {}",
+                response.status()
+            );
+        }
+
+        shutdown.cancel();
+        let join_result = server_task.await.expect("server task");
+        assert!(
+            join_result.is_ok(),
+            "server should shut down cleanly: {join_result:?}"
+        );
     }
 
     #[tokio::test]

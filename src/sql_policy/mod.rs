@@ -103,27 +103,30 @@ impl ProviderKind {
 
     fn rules(self) -> ProviderRules {
         match self {
-            Self::DuckDb => ProviderRules {
+            Self::DuckDb | Self::Generic => ProviderRules {
                 external_functions: DUCKDB_EXTERNAL_ACCESS_FUNCTIONS,
+                system_functions: &[],
                 system_function_prefixes: &[],
                 deny_stage_relations: false,
             },
             Self::Databricks => ProviderRules {
                 external_functions: DATABRICKS_EXTERNAL_ACCESS_FUNCTIONS,
+                system_functions: DATABRICKS_SYSTEM_FUNCTIONS,
                 system_function_prefixes: &[],
                 deny_stage_relations: false,
             },
             Self::BigQuery => ProviderRules {
                 external_functions: BIGQUERY_EXTERNAL_ACCESS_FUNCTIONS,
+                system_functions: &[],
                 system_function_prefixes: &[],
                 deny_stage_relations: false,
             },
             Self::Snowflake => ProviderRules {
-                external_functions: &[],
+                external_functions: SNOWFLAKE_EXTERNAL_ACCESS_FUNCTIONS,
+                system_functions: &[],
                 system_function_prefixes: SNOWFLAKE_SYSTEM_FUNCTION_PREFIXES,
                 deny_stage_relations: true,
             },
-            Self::Generic => ProviderRules::EMPTY,
         }
     }
 }
@@ -141,9 +144,25 @@ pub(crate) fn validate_sql(statement: &str, provider: &str) -> Result<()> {
     }
 
     let kind = ProviderKind::from_provider_name(provider);
-    let ast = kind
-        .parse(statement)
-        .map_err(|error| DbtNovaError::InvalidParams(format!("Invalid SQL syntax: {error}")))?;
+    let ast = match kind.parse(statement) {
+        Ok(ast) => ast,
+        Err(error) => {
+            // Snowflake stage syntax does not parse in sqlparser. A parse
+            // failure is already a denial; report the stage rule when the text
+            // carries a stage reference so operators see the real reason.
+            if kind == ProviderKind::Snowflake && error.to_string().contains('@') {
+                return Err(ReadOnlyDenial::ExternalSourceRelation {
+                    provider: "Snowflake",
+                    relation: "<stage>".to_string(),
+                }
+                .into_error());
+            }
+            tracing::debug!(error = %error, "SQL statement parse failed");
+            return Err(DbtNovaError::InvalidParams(
+                "Invalid SQL syntax".to_string(),
+            ));
+        }
+    };
 
     if ast.len() != 1 {
         return Err(ReadOnlyDenial::MultiStatement.into_error());
@@ -202,7 +221,7 @@ fn explain_options_request_execution(options: Option<&[UtilityOption]>) -> bool 
     };
     options.iter().any(|option| {
         let name = option.name.value.to_ascii_lowercase();
-        (name == "analyze" || name == "estimate")
+        (name == "analyze" || name == "analyse" || name == "estimate")
             && !explain_option_is_disabled(option.arg.as_ref())
     })
 }
@@ -293,6 +312,11 @@ impl Visitor for PolicyVisitor {
     type Break = Box<ReadOnlyDenial>;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let SetExpr::Select(select) = query.body.as_ref()
+            && select.into.is_some()
+        {
+            return ControlFlow::Break(Box::new(ReadOnlyDenial::SelectInto));
+        }
         if let Some(lock) = query.locks.first() {
             return ControlFlow::Break(Box::new(ReadOnlyDenial::LockingRead {
                 clause: lock.lock_type.to_string(),
@@ -330,6 +354,14 @@ impl Visitor for PolicyVisitor {
                 {
                     return ControlFlow::Break(Box::new(denial));
                 }
+                if self.kind == ProviderKind::Databricks
+                    && object_name_is_databricks_external_path(name)
+                {
+                    return ControlFlow::Break(Box::new(ReadOnlyDenial::ExternalSourceRelation {
+                        provider: self.kind.label(),
+                        relation: name.to_string(),
+                    }));
+                }
                 if self.rules.deny_stage_relations && object_name_is_stage(name) {
                     return ControlFlow::Break(Box::new(ReadOnlyDenial::ExternalSourceRelation {
                         provider: self.kind.label(),
@@ -358,17 +390,12 @@ impl Visitor for PolicyVisitor {
 #[derive(Debug, Clone, Copy)]
 struct ProviderRules {
     external_functions: &'static [&'static str],
+    system_functions: &'static [&'static str],
     system_function_prefixes: &'static [&'static str],
     deny_stage_relations: bool,
 }
 
 impl ProviderRules {
-    const EMPTY: Self = Self {
-        external_functions: &[],
-        system_function_prefixes: &[],
-        deny_stage_relations: false,
-    };
-
     fn function_denial(&self, provider: ProviderKind, name: &ObjectName) -> Option<ReadOnlyDenial> {
         let function = leaf_ident(name)?;
         if self
@@ -382,6 +409,16 @@ impl ProviderRules {
             });
         }
         let lower = function.to_ascii_lowercase();
+        if self
+            .system_functions
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(function))
+        {
+            return Some(ReadOnlyDenial::SystemFunction {
+                provider: provider.label(),
+                function: function.to_string(),
+            });
+        }
         if self
             .system_function_prefixes
             .iter()
@@ -402,6 +439,24 @@ fn leaf_ident(name: &ObjectName) -> Option<&str> {
         .rev()
         .find_map(|part| part.as_ident())
         .map(|ident| ident.value.as_str())
+}
+
+fn object_name_is_databricks_external_path(name: &ObjectName) -> bool {
+    let parts = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .map(|ident| ident.value.as_str())
+        .collect::<Vec<_>>();
+    if parts.len() < 2 {
+        return false;
+    }
+    let format = parts[0].to_ascii_lowercase();
+    let path = parts[1];
+    matches!(
+        format.as_str(),
+        "csv" | "json" | "parquet" | "delta" | "orc" | "avro" | "text" | "binaryfile"
+    ) && (path.contains(":/") || path.starts_with('/'))
 }
 
 fn object_name_is_stage(name: &ObjectName) -> bool {
@@ -431,11 +486,30 @@ const DUCKDB_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &[
     "read_ndjson_objects_auto",
     "read_parquet",
     "read_text",
+    "query",
 ];
 
-const DATABRICKS_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &["read_files"];
+const DATABRICKS_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &[
+    "read_files",
+    "http_request",
+    "read_kafka",
+    "read_kinesis",
+    "read_pubsub",
+    "read_pulsar",
+    "ai_query",
+    "try_secret",
+];
+
+const DATABRICKS_SYSTEM_FUNCTIONS: &[&str] = &["secret"];
 
 const BIGQUERY_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &["external_query"];
+
+const SNOWFLAKE_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &[
+    "infer_schema",
+    "get_presigned_url",
+    "build_scoped_file_url",
+    "build_stage_file_url",
+];
 
 const SNOWFLAKE_SYSTEM_FUNCTION_PREFIXES: &[&str] = &["system$"];
 
@@ -755,9 +829,88 @@ mod tests {
         let error = validate_sql("select $1 from @my_stage", "snowflake")
             .expect_err("Snowflake stage reads should be denied");
         assert!(
-            error.to_string().contains("external source relation")
-                || error.to_string().contains("Invalid SQL syntax"),
-            "unexpected denial: {error}"
+            error.to_string().contains("external source relation"),
+            "expected the stage rule, got: {error}"
+        );
+    }
+
+    #[test]
+    fn preserves_generic_duckdb_scan_denials() {
+        assert_denied(
+            "select * from read_csv_auto('/tmp/orders.csv')",
+            "generic",
+            "external access",
+        );
+    }
+
+    #[test]
+    fn denies_duckdb_query_table_function() {
+        assert_denied(
+            "select * from query('select 1')",
+            "duckdb",
+            "external access",
+        );
+    }
+
+    #[test]
+    fn denies_databricks_external_path_relations() {
+        for sql in [
+            "select * from parquet.`s3://bucket/orders.parquet`",
+            "select * from parquet.`dbfs:/mnt/orders.parquet`",
+        ] {
+            let error = validate_sql(sql, "databricks")
+                .expect_err(&format!("path-based relation should be denied: {sql}"));
+            assert!(
+                error.to_string().contains("external source relation"),
+                "expected the path rule for {sql}, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn denies_databricks_network_and_secret_functions() {
+        for sql in [
+            "select http_request('https://example.com', 'POST')",
+            "select * from read_kafka('kafka://broker/topic')",
+            "select * from read_kinesis('stream')",
+            "select ai_query('endpoint', 'prompt')",
+        ] {
+            assert_denied(sql, "databricks", "external access");
+        }
+        assert_denied(
+            "select secret('scope', 'key')",
+            "databricks",
+            "system function",
+        );
+        assert_allowed("select secret_score(x) from orders", "databricks");
+    }
+
+    #[test]
+    fn denies_snowflake_external_functions() {
+        assert_denied(
+            "select get_presigned_url('stage', 'file.csv')",
+            "snowflake",
+            "external access",
+        );
+        assert_denied(
+            "select build_stage_file_url('stage', 'file.csv')",
+            "snowflake",
+            "external access",
+        );
+        assert_denied(
+            "select * from table(infer_schema(location => '@stage'))",
+            "snowflake",
+            "external access",
+        );
+    }
+
+    #[test]
+    fn denies_explain_analyse_and_nested_select_into() {
+        assert_denied("explain (analyse) select 1", "generic", "EXPLAIN ANALYZE");
+        assert_denied(
+            "select * from (select * into x from orders) y",
+            "generic",
+            "SELECT INTO",
         );
     }
 }
