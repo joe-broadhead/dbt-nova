@@ -39,6 +39,9 @@ prove that the configured credential is read-only, and it does not inspect
 unknown user-defined functions. Use least-privilege read-only credentials and
 keep `execute_sql` denied on discovery-only surfaces.
 
+See [Read-only SQL Policy](../development/read-only-sql-policy.md) for the full
+rule catalogue, provider posture model, and residual risk.
+
 ## Read-only Provider Posture
 
 `health` reports `sql.read_only` with the provider, the statement policy
