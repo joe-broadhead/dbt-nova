@@ -38,11 +38,12 @@ async fn test_batch_get_entities_all_found() {
             .unwrap(),
         0
     );
-    assert!(
+    assert_eq!(
         data.get("not_found")
             .and_then(|n| n.as_array())
             .unwrap()
-            .is_empty()
+            .len(),
+        0
     );
 }
 #[tokio::test(flavor = "multi_thread")]

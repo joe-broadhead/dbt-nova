@@ -532,8 +532,14 @@ mod tests {
             identifier_match_positions("type_of_channel", "type_of_channel"),
             vec![0]
         );
-        assert!(identifier_match_positions("new_type_of_channel", "type_of_channel").is_empty());
-        assert!(identifier_match_positions("type_of_channel_v2", "type_of_channel").is_empty());
+        assert_eq!(
+            identifier_match_positions("new_type_of_channel", "type_of_channel").len(),
+            0
+        );
+        assert_eq!(
+            identifier_match_positions("type_of_channel_v2", "type_of_channel").len(),
+            0
+        );
         assert_eq!(
             identifier_match_positions("select t.type_of_channel from table t", "type_of_channel"),
             vec![9]

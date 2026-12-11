@@ -400,7 +400,7 @@ mod tests {
         let options = build_nova_meta_validation_options(&NovaMetaAuditArgs::default())
             .expect("build options");
         assert_eq!(options.project_dir, std::path::PathBuf::from("."));
-        assert!(options.paths.is_empty());
+        assert_eq!(options.paths.len(), 0);
     }
 
     #[test]

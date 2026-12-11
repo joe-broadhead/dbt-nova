@@ -568,8 +568,8 @@ mod tests {
     fn validate_runtime_config_populates_runtime_fields() {
         let config =
             validate_runtime_config(DbtNovaConfig::default()).expect("validation should pass");
-        assert!(!config.storage_instance_id.is_empty());
-        assert!(!config.search.embedding_cache_dir.is_empty());
+        assert_ne!(config.storage_instance_id, "");
+        assert_ne!(config.search.embedding_cache_dir, "");
     }
 
     #[test]
