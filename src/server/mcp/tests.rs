@@ -752,6 +752,14 @@ async fn health_reports_ready_status_and_metrics_payload() {
     let server = spawn_ready_server(temp_dir.path()).await;
 
     let payload = tool_response_json(server.health().await);
+    assert_eq!(
+        payload["data"]["sql"]["provider"],
+        serde_json::json!("databricks")
+    );
+    assert_eq!(
+        payload["data"]["sql"]["read_only"]["posture"],
+        serde_json::json!("declared")
+    );
     assert_eq!(payload["success"], serde_json::json!(true));
     assert_eq!(payload["data"]["status"], serde_json::json!("ready"));
     assert!(payload["data"]["tool_metrics"].is_object());
