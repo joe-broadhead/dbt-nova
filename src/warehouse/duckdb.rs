@@ -574,6 +574,9 @@ fn duck_value_to_json(value: DuckValue) -> Value {
                 .collect(),
         ),
         DuckValue::Union(value) => duck_value_to_json(*value),
+        // `duckdb::types::Value` is non-exhaustive; render unknown future
+        // variants explicitly instead of failing the response.
+        other => Value::String(format!("{other:?}")),
     }
 }
 
