@@ -24,6 +24,26 @@ clients should ignore unknown fields, and Nova should document any removal or
 rename as a breaking change. `_nova_result_meta` remains transport and response
 budget metadata; API contract data is not nested under it.
 
+## Manifest Identity
+
+Every MCP data-tool success response and the CLI `tool call` / `health check`
+envelopes include an additive top-level `manifest` object:
+
+```json
+{
+  "manifest": {
+    "manifest_id": "analytics_dev",
+    "surface": "local",
+    "storage_instance_id": "analytics-dev"
+  }
+}
+```
+
+`manifest_id` is the resolved scope, `surface` is the scope-grant surface that
+served the call, and `storage_instance_id` is the storage instance backing the
+scope. Scope-resolution errors carry the requested id and the available ids in
+`details` instead of a resolved `manifest` block.
+
 ## Success Response
 
 ```json
@@ -31,6 +51,11 @@ budget metadata; API contract data is not nested under it.
   "api": {
     "envelope": "nova.response.v1",
     "nova_version": "0.0.6"
+  },
+  "manifest": {
+    "manifest_id": "default",
+    "surface": "local",
+    "storage_instance_id": "manifest-abc123"
   },
   "success": true,
   "count": 5,

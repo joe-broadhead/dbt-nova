@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use moka::sync::Cache as MokaCache;
 use serde_json::Value as JsonValue;
 use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::core::LayerRule;
 use crate::config::{ArtifactFetchPolicy, DbtNovaConfig};
@@ -641,6 +642,7 @@ pub struct ManifestSearchHandle {
     notify: Arc<Notify>,
     refresh_stats: Arc<RwLock<RefreshStats>>,
     config: Arc<RwLock<DbtNovaConfig>>,
+    shutdown: CancellationToken,
 }
 
 enum ManifestSearchState {
@@ -714,16 +716,19 @@ impl ManifestSearchHandle {
             notify_clone.notify_waiters();
         });
 
+        let shutdown = CancellationToken::new();
         let refresh_state_handle = state.clone();
         let refresh_notify = notify.clone();
         let refresh_stats_shared = refresh_stats.clone();
         let refresh_config = config_arc.clone();
+        let refresh_shutdown = shutdown.clone();
         tokio::spawn(async move {
             refresh_loop(
                 refresh_state_handle,
                 refresh_notify,
                 refresh_stats_shared,
                 refresh_config,
+                refresh_shutdown,
             )
             .await;
         });
@@ -733,6 +738,7 @@ impl ManifestSearchHandle {
             notify,
             refresh_stats,
             config: config_arc,
+            shutdown,
         }
     }
 
@@ -740,6 +746,27 @@ impl ManifestSearchHandle {
     #[must_use]
     pub async fn config_snapshot(&self) -> DbtNovaConfig {
         self.config.read().await.clone()
+    }
+
+    /// Stop the background refresh loop for this handle.
+    ///
+    /// In-flight loads finish and then drop; callers that hold an
+    /// `Arc<ManifestSearch>` keep it alive until their request completes.
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Whether two handles own the same manifest state.
+    #[must_use]
+    pub fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Whether the background refresh loop has been cancelled.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_cancelled()
     }
 
     /// Get the active manifest instance or return an error when unavailable.
@@ -973,17 +1000,27 @@ async fn refresh_loop(
     notify: Arc<Notify>,
     refresh_stats: Arc<RwLock<RefreshStats>>,
     config: Arc<RwLock<DbtNovaConfig>>,
+    shutdown: CancellationToken,
 ) {
     loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
         let (refresh_secs, read_only) = {
             let guard = config.read().await;
             (guard.manifest_refresh_secs, guard.storage_read_only)
         };
         if refresh_secs == 0 || read_only {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = shutdown.cancelled() => return,
+            }
             continue;
         }
-        tokio::time::sleep(Duration::from_secs(refresh_secs)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(refresh_secs)) => {}
+            () = shutdown.cancelled() => return,
+        }
         let config_snapshot = { config.read().await.clone() };
         let active = {
             let guard = state.read().await;

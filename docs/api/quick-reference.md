@@ -1,6 +1,6 @@
 # Tools Quick Reference
 
-One-page cheatsheet for the canonical catalog of 53 MCP tools. Runtime
+One-page cheatsheet for the canonical catalog of 54 MCP tools. Runtime
 server exposure may be narrowed by `DBT_NOVA_TOOL_PROFILE`, allowlist, or
 denylist. See [Tools Reference](tools.md#stability-and-profiles) for the
 machine-checked stability tier, profile, and safety-gate matrix.
@@ -105,6 +105,7 @@ machine-checked stability tier, profile, and safety-gate matrix.
 | Tool | Purpose | Key Parameters |
 |------|---------|----------------|
 | `health` | Readiness and status check | (none) |
+| `list_manifests` | List manifest scopes visible to the current surface | - |
 | `reload_manifest` | Reload manifest and rebuild indexes | no args for current source; source changes require `DBT_NOVA_MCP_ENABLE_MANIFEST_RELOAD=1` |
 | `warm_manifest` | Warm semantic caches for current manifest source | `vector`, `sparse`, `reranker`, `force` |
 | `show_config` | Inspect active/default runtime config | `defaults` |

@@ -21,8 +21,8 @@ use crate::cli::eval_cmd::{
 };
 use crate::cli::health_cmd::build_cli_health_payload;
 use crate::cli::manifest::{
-    build_manifest_load_config, build_manifest_reload_config, build_manifest_warm_tool_response,
-    execute_manifest_load,
+    build_manifest_load_config_with_scope, build_manifest_reload_config_with_scope,
+    build_manifest_warm_tool_response, execute_manifest_load,
 };
 use crate::cli::nova_meta_cmd::build_nova_meta_tool_response;
 use crate::cli::output::{CliEnvelope, error_envelope};
@@ -50,7 +50,7 @@ use crate::params::{
     TraceReplayParams, TraceSummarizeParams, ValidateDagParams, ValidateEvalSuiteParams,
     ValidateNovaMetaParams, WarmManifestParams,
 };
-use crate::responses::SuccessResponse;
+use crate::responses::{ManifestIdentity, SuccessResponse};
 
 use super::{DispatchError, DispatchResult};
 
@@ -63,7 +63,7 @@ struct ToolRegistryEntry {
     dispatch: ToolDispatchFn,
 }
 
-const TOOL_REGISTRY: [ToolRegistryEntry; 53] = [
+const TOOL_REGISTRY: [ToolRegistryEntry; 54] = [
     ToolRegistryEntry {
         name: "search",
         dispatch: dispatch_search,
@@ -185,6 +185,10 @@ const TOOL_REGISTRY: [ToolRegistryEntry; 53] = [
         dispatch: dispatch_health,
     },
     ToolRegistryEntry {
+        name: "list_manifests",
+        dispatch: dispatch_list_manifests,
+    },
+    ToolRegistryEntry {
         name: "reload_manifest",
         dispatch: dispatch_reload_manifest,
     },
@@ -289,11 +293,16 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     if tool_entry.name == "reload_manifest" {
         return run_reload_manifest_tool_call(args, started).await;
     }
-    let params = resolve_params_value(args)
+    let mut params = resolve_params_value(args)
+        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let explicit_manifest_id = extract_manifest_id(&mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
-    let config = build_manifest_load_config(&manifest_load_args_from_tool_args(args))
-        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let config = build_manifest_load_config_with_scope(
+        &manifest_load_args_from_tool_args(args),
+        explicit_manifest_id.as_deref(),
+    )
+    .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
@@ -326,10 +335,12 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     );
 
     if args.json {
+        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
+            Some(identity),
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -347,14 +358,19 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
 }
 
 async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) -> DispatchResult {
-    let params = resolve_params_value(args)
+    let mut params = resolve_params_value(args)
+        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let explicit_manifest_id = extract_manifest_id(&mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
     let reload_params: ReloadManifestParams = decode_tool_params("reload_manifest", params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let reload_args = build_reload_args_from_tool_call(args, &reload_params);
-    let config = build_manifest_reload_config(&reload_args)
-        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let config =
+        build_manifest_reload_config_with_scope(&reload_args, explicit_manifest_id.as_deref())
+            .map_err(|error| {
+                render_or_propagate_error(args, error, started.elapsed().as_millis())
+            })?;
     let load_result = execute_manifest_load(config)
         .await
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
@@ -385,10 +401,12 @@ async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) ->
     );
 
     if args.json {
+        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
+            Some(identity),
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -409,9 +427,15 @@ fn tool_call_success_envelope(
     command: impl Into<String>,
     result: JsonValue,
     elapsed_ms: u128,
+    identity: Option<ManifestIdentity>,
 ) -> CliEnvelope<JsonValue> {
     let (data, tool_response_meta) = split_tool_success_response(result);
-    CliEnvelope::success_with_tool_response(command, data, tool_response_meta, elapsed_ms)
+    let envelope =
+        CliEnvelope::success_with_tool_response(command, data, tool_response_meta, elapsed_ms);
+    match identity {
+        Some(identity) => envelope.with_manifest(identity),
+        None => envelope,
+    }
 }
 
 fn split_tool_success_response(result: JsonValue) -> (JsonValue, Option<JsonValue>) {
@@ -514,6 +538,19 @@ fn manifest_load_args_from_tool_args(args: &ToolCallArgs) -> ManifestLoadArgs {
         cleanup_storage_on_start: args.cleanup_storage_on_start,
         read_only: args.read_only,
         json: false,
+    }
+}
+
+fn extract_manifest_id(params: &mut JsonValue) -> Result<Option<String>> {
+    let Some(object) = params.as_object_mut() else {
+        return Ok(None);
+    };
+    match object.remove("manifest_id") {
+        Some(JsonValue::String(value)) => Ok(Some(value)),
+        Some(JsonValue::Null) | None => Ok(None),
+        Some(_) => Err(DbtNovaError::InvalidParams(
+            "manifest_id must be a string".to_string(),
+        )),
     }
 }
 
@@ -1038,6 +1075,40 @@ fn dispatch_health(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'
     })
 }
 
+fn dispatch_list_manifests(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'_> {
+    Box::pin(async move {
+        decode_empty_params("list_manifests", params)?;
+        let config = searcher.config();
+        let source = if config.manifest_uri.trim().is_empty() {
+            config.manifest_path.as_str()
+        } else {
+            config.manifest_uri.as_str()
+        };
+        let payload = serde_json::json!({
+            "surface": "local",
+            "deployment_contract": !config.deploy_file.trim().is_empty(),
+            "default_manifest_id": &config.manifest_id,
+            "process_default_manifest_id": &config.manifest_id,
+            "scope_stats": {
+                "resident_count": 1,
+                "max_resident": config.scope_max_resident,
+                "idle_ttl_secs": config.scope_idle_ttl_secs,
+            },
+            "scopes": [{
+                "manifest_id": &config.manifest_id,
+                "status": "resident",
+                "resident": true,
+                "storage_instance_id": &config.storage_instance_id,
+                "sql_provider": &config.sql_provider,
+                "source_kind": if config.manifest_uri.trim().is_empty() { "file" } else { "uri" },
+                "source_hint": crate::utils::sanitize_uri(source),
+            }],
+        });
+        serde_json::to_value(SuccessResponse::new(payload, 1))
+            .map_err(|error| DbtNovaError::ServerError(error.to_string()))
+    })
+}
+
 fn dispatch_reload_manifest(_searcher: &ManifestSearch, _params: JsonValue) -> ToolFuture<'_> {
     Box::pin(async move {
         Err(DbtNovaError::InvalidParams(
@@ -1218,6 +1289,7 @@ mod tests {
         let empty_param_tools = [
             "show_metadata",
             "health",
+            "list_manifests",
             "list_tags",
             "list_packages",
             "list_databases",
@@ -1330,6 +1402,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_list_manifests_reports_active_scope() {
+        let searcher = fixture_searcher().await;
+        let result = dispatch_tool(&searcher, "list_manifests", serde_json::json!({}))
+            .await
+            .expect("list_manifests");
+        assert_eq!(result["success"], serde_json::json!(true));
+        assert_eq!(
+            result["data"]["default_manifest_id"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            result["data"]["deployment_contract"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            result["data"]["scopes"][0]["manifest_id"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            result["data"]["scopes"][0]["status"],
+            serde_json::json!("resident")
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_get_agent_readiness_returns_standard_response_shape() {
         let searcher = fixture_searcher().await;
         let result = dispatch_tool(
@@ -1391,6 +1488,7 @@ mod tests {
                 ]
             }),
             7,
+            None,
         );
         let payload = serde_json::to_value(envelope).expect("serialize CLI envelope");
 
@@ -1439,7 +1537,7 @@ mod tests {
         )
         .await
         .expect("agent readiness");
-        let envelope = tool_call_success_envelope("tool call get_agent_readiness", result, 9);
+        let envelope = tool_call_success_envelope("tool call get_agent_readiness", result, 9, None);
         let payload = serde_json::to_value(envelope).expect("serialize CLI envelope");
 
         assert_cli_envelope_schema(&payload);
