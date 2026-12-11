@@ -72,6 +72,7 @@
     "min_prefix_suffix_length": 2,
     "sql_proximity_max_distance": 100
   },
+  "deploy_file": "",
   "entity_cache_size": 1000,
   "governance_gate": {
     "block_on_failure": true,
@@ -134,6 +135,7 @@
   "manifest_fetch_timeout_secs": 300,
   "manifest_http_connect_timeout_secs": 10,
   "manifest_http_timeout_secs": 120,
+  "manifest_id": "default",
   "manifest_max_bytes": 268435456,
   "manifest_path": "manifest.json",
   "manifest_prune_allow_ids": [],
@@ -182,6 +184,8 @@
   "recipes_dir": "analyses/recipes",
   "result_profile": "standard",
   "runtime_preset": "local-dev",
+  "scope_idle_ttl_secs": 900,
+  "scope_max_resident": 1,
   "search": {
     "analyst_candidate_false_deboost_factor": 0.44999998807907104,
     "analyst_nova_semantic_match_multiplier": 1.350000023841858,

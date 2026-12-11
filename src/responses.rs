@@ -25,6 +25,34 @@ pub fn attach_response_api_contract(value: &mut JsonValue) {
     }
 }
 
+/// Identity of the manifest scope and surface that produced a response.
+#[derive(Debug, Clone, Serialize)]
+pub struct ManifestIdentity {
+    pub manifest_id: String,
+    pub surface: String,
+    pub storage_instance_id: String,
+}
+
+impl ManifestIdentity {
+    /// Build an identity from a resolved scope config and surface name.
+    #[must_use]
+    pub fn from_config(config: &crate::config::DbtNovaConfig, surface: &str) -> Self {
+        Self {
+            manifest_id: config.manifest_id.clone(),
+            surface: surface.to_string(),
+            storage_instance_id: config.storage_instance_id.clone(),
+        }
+    }
+}
+
+/// Attach the additive `manifest` block used by MCP and CLI envelopes.
+pub fn attach_manifest_identity(value: &mut JsonValue, identity: &ManifestIdentity) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.entry("manifest".to_string())
+            .or_insert_with(|| serde_json::json!(identity));
+    }
+}
+
 #[derive(Serialize)]
 pub struct PaginationInfo {
     pub success: bool,
@@ -131,5 +159,28 @@ impl<T: Serialize> SearchResponse<T> {
     pub fn with_analysis_hints(mut self, analysis_hints: Vec<String>) -> Self {
         self.analysis_hints = Some(analysis_hints);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_identity_is_attached_once() {
+        let identity = ManifestIdentity {
+            manifest_id: "analytics_dev".to_string(),
+            surface: "local".to_string(),
+            storage_instance_id: "analytics-dev".to_string(),
+        };
+        let mut value = serde_json::json!({"success": true});
+        attach_manifest_identity(&mut value, &identity);
+        assert_eq!(value["manifest"]["manifest_id"], "analytics_dev");
+        assert_eq!(value["manifest"]["surface"], "local");
+        assert_eq!(value["manifest"]["storage_instance_id"], "analytics-dev");
+
+        let mut existing = serde_json::json!({"manifest": {"manifest_id": "explicit"}});
+        attach_manifest_identity(&mut existing, &identity);
+        assert_eq!(existing["manifest"]["manifest_id"], "explicit");
     }
 }

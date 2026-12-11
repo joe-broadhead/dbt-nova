@@ -25,8 +25,11 @@ pub async fn run_check_command(args: &HealthCheckArgs) -> DispatchResult {
     let payload = build_cli_health_payload(&load_result.search).await;
 
     if args.json {
+        let identity =
+            crate::responses::ManifestIdentity::from_config(load_result.search.config(), "local");
         let envelope =
-            CliEnvelope::success("health check", &payload, started.elapsed().as_millis());
+            CliEnvelope::success("health check", &payload, started.elapsed().as_millis())
+                .with_manifest(identity);
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
             rendered: false,
