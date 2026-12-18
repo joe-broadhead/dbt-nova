@@ -355,6 +355,8 @@ pub struct DbtNovaConfig {
     pub manifest_cache_dir: String,
     /// Default recipe directory (relative to manifest directory when relative path is provided)
     pub recipes_dir: String,
+    /// Strict recipe parameter mode: forbids raw placeholder types and runtime placeholder type overrides.
+    pub recipe_strict_params: bool,
     /// Seconds to keep cached manifest before refreshing (0 = never refresh)
     pub manifest_refresh_secs: u64,
     /// Maximum number of bytes allowed for remote manifest fetches (0 = unlimited)
@@ -521,6 +523,7 @@ impl Default for DbtNovaConfig {
             manifest_uri: String::new(),
             manifest_cache_dir: String::new(),
             recipes_dir: "analyses/recipes".to_string(),
+            recipe_strict_params: false,
             manifest_refresh_secs: 300,
             manifest_max_bytes: 256 * 1024 * 1024, // 256 MiB
             manifest_http_connect_timeout_secs: 10,
@@ -632,19 +635,24 @@ impl DbtNovaConfig {
     pub fn apply_runtime_preset(&mut self, preset: RuntimePreset) {
         self.runtime_preset = preset;
         match preset {
-            RuntimePreset::LocalDev => {}
+            RuntimePreset::LocalDev => {
+                self.recipe_strict_params = false;
+            }
             RuntimePreset::CiAudit => {
+                self.recipe_strict_params = false;
                 self.search.enable_vector_search = false;
                 self.search.enable_sparse_search = false;
                 self.search.enable_reranker = false;
                 self.tool_denylist = tool_name_csv(CI_AUDIT_TOOL_DENYLIST);
             }
             RuntimePreset::HostedDiscovery => {
+                self.recipe_strict_params = true;
                 self.server_transport = ServerTransport::StreamableHttp;
                 self.tool_profile = DEFAULT_MCP_TOOL_PROFILE.to_string();
                 self.tool_denylist = tool_name_csv(HOSTED_DISCOVERY_TOOL_DENYLIST);
             }
             RuntimePreset::HostedSqlTrusted => {
+                self.recipe_strict_params = true;
                 self.server_transport = ServerTransport::StreamableHttp;
                 self.tool_profile = "analyst".to_string();
                 self.tool_denylist = tool_name_csv(HOSTED_SQL_TRUSTED_TOOL_DENYLIST);
@@ -1500,6 +1508,9 @@ impl DbtNovaConfig {
 
     fn apply_recipe_env(&mut self) {
         set_string("DBT_NOVA_RECIPES_DIR", &mut self.recipes_dir);
+        if let Some(value) = parse_bool("DBT_NOVA_RECIPE_STRICT_PARAMS") {
+            self.recipe_strict_params = value;
+        }
     }
 
     fn apply_lineage_and_cache_env(&mut self) {

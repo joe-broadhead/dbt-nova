@@ -83,6 +83,7 @@ pub struct ManifestSearch {
     // === Manifest info ===
     pub(crate) manifest_source_uri: String,
     pub(crate) manifest_hash: String,
+    pub(crate) manifest_sha256: String,
     pub(crate) manifest_len: u64,
     pub(crate) manifest_modified_ms: u128,
     pub(crate) manifest_version: String,
@@ -911,6 +912,9 @@ impl ManifestSearchHandle {
                 .await
                 .map_err(|e| DbtNovaError::ServerError(e.to_string()))
                 .and_then(|r| r);
+            if result.is_ok() {
+                crate::warehouse::duckdb::evict_duckdb_pools().await;
+            }
 
             let mut guard = state_clone.write().await;
             match result {
@@ -1084,6 +1088,9 @@ async fn refresh_loop(
                 .await
                 .map_err(|e| DbtNovaError::ServerError(e.to_string()))
                 .and_then(|r| r);
+            if result.is_ok() {
+                crate::warehouse::duckdb::evict_duckdb_pools().await;
+            }
 
             let mut guard = state_clone.write().await;
             match result {

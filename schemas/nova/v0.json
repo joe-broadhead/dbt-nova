@@ -21,7 +21,8 @@
         "metric": { "$ref": "#/$defs/NovaMetric" },
         "metrics": { "type": "array", "items": { "$ref": "#/$defs/NovaMetric" } },
         "governance": { "$ref": "#/$defs/NovaGovernance" },
-        "search": { "$ref": "#/$defs/NovaSearchMeta" }
+        "search": { "$ref": "#/$defs/NovaSearchMeta" },
+        "recipe": { "$ref": "#/$defs/NovaRecipe" }
       }
     }
   },
@@ -94,6 +95,72 @@
         "label": { "type": "string" }
       },
       "required": ["field", "operator"]
+    },
+    "NovaRecipe": {
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  { "type": "string" },
+                  { "$ref": "#/$defs/NovaRecipeParameter" }
+                ]
+              }
+            },
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/NovaRecipeParameter" }
+            }
+          ]
+        },
+        "output_columns": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NovaRecipeOutputColumn" }
+        }
+      }
+    },
+    "NovaRecipeParameter": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "type": {
+          "enum": [
+            "string",
+            "identifier",
+            "ident",
+            "id",
+            "number",
+            "numeric",
+            "int",
+            "integer",
+            "float",
+            "decimal",
+            "boolean",
+            "bool",
+            "raw",
+            "expression",
+            "sql"
+          ]
+        },
+        "placeholder_type": { "type": "string" },
+        "parameter_type": { "type": "string" },
+        "required": { "type": "boolean" },
+        "default": {},
+        "description": { "type": "string" }
+      }
+    },
+    "NovaRecipeOutputColumn": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "type": { "type": "string" },
+        "description": { "type": "string" },
+        "nullable": { "type": "boolean" }
+      },
+      "required": ["name"]
     },
     "NovaGovernance": {
       "type": "object",

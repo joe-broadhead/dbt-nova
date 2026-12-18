@@ -5,6 +5,7 @@ use std::path::{Component, Path};
 use serde_json::Value as JsonValue;
 use tracing::instrument;
 
+use crate::config::warehouse::DEFAULT_SQL_PROVIDER;
 use crate::error::{DbtNovaError, Result};
 use crate::manifest::search::ManifestSearch;
 use crate::params::{ExecuteSqlParams, GetRecipeParams, RunRecipeParams, SearchRecipesParams};
@@ -15,8 +16,10 @@ mod placeholder;
 
 use jinja_scan::{recipe_query_jinja_markers, recipe_query_snippet};
 use placeholder::{
-    apply_runtime_parameter_substitution, coerce_placeholder_value, contains_query_placeholders,
-    normalize_recipe_query_key, parse_placeholder_at, resolve_placeholder_value_type,
+    PlaceholderBindStyle, PlaceholderRenderOptions, RenderedPlaceholderSql, SqlStringDialect,
+    coerce_placeholder_value, contains_query_placeholders, ensure_placeholder_type_permitted,
+    normalize_recipe_query_key, parse_placeholder_at, render_placeholder_sql,
+    resolve_placeholder_value_type,
 };
 
 mod types;
@@ -58,7 +61,7 @@ impl ManifestSearch {
             .skip(offset)
             .take(end.saturating_sub(offset))
         {
-            let schema = self.recipe_parameter_schema(recipe, None, None)?;
+            let schema = self.recipe_parameter_schema(recipe, None, None, false)?;
             let mut item = serde_json::json!({
                 "id": recipe.id,
                 "topic": recipe.id,
@@ -104,6 +107,13 @@ impl ManifestSearch {
         }
 
         let recipe = self.find_recipe(&params.recipe_id)?;
+        let strict = self.config.recipe_strict_params;
+        reject_strict_recipe_type_overrides(
+            strict,
+            "get_recipe",
+            params.placeholder_types.as_ref(),
+            params.parameter_types.as_ref(),
+        )?;
         let placeholder_types = resolve_recipe_placeholder_types(
             params.placeholder_types.as_ref(),
             params.parameter_types.as_ref(),
@@ -120,6 +130,7 @@ impl ManifestSearch {
             &recipe,
             params.parameters.as_ref(),
             placeholder_types.as_ref(),
+            strict,
         )?;
         validate_recipe_renderable_for_get(&recipe.id, params, &schema)?;
 
@@ -130,12 +141,17 @@ impl ManifestSearch {
             .collect();
         let query_payloads = if params.include_queries {
             let prepared_queries = self.prepare_recipe_queries(&recipe.queries)?;
+            let render_options = PlaceholderRenderOptions::literal(
+                SqlStringDialect::from_provider(&recipe_sql_provider(self)),
+                strict,
+            );
             Some(build_recipe_query_payloads(
                 &recipe.id,
                 &prepared_queries,
                 &schema,
                 params.include_sql,
                 placeholder_types.as_ref(),
+                render_options,
             )?)
         } else {
             None
@@ -165,6 +181,13 @@ impl ManifestSearch {
         }
 
         let recipe = self.find_recipe(&params.recipe_id)?;
+        let strict = self.config.recipe_strict_params;
+        reject_strict_recipe_type_overrides(
+            strict,
+            "run_recipe",
+            params.placeholder_types.as_ref(),
+            params.parameter_types.as_ref(),
+        )?;
         let placeholder_types = resolve_recipe_placeholder_types(
             params.placeholder_types.as_ref(),
             params.parameter_types.as_ref(),
@@ -190,6 +213,7 @@ impl ManifestSearch {
             .iter()
             .map(|prepared| prepared.query.name.clone())
             .collect();
+        let analysis_ids = ordered_unique_analysis_ids(&prepared_queries);
         let schema = self.recipe_parameter_schema(
             &RecipeRecord {
                 id: recipe.id.clone(),
@@ -198,21 +222,38 @@ impl ManifestSearch {
             },
             params.parameters.as_ref(),
             placeholder_types.as_ref(),
+            strict,
         )?;
         ensure_recipe_parameters_ready(&recipe.id, &prepared_queries, &schema)?;
 
+        let provider = recipe_sql_provider(self);
+        let render_options = PlaceholderRenderOptions {
+            dialect: SqlStringDialect::from_provider(&provider),
+            bind_style: PlaceholderBindStyle::from_provider(&provider),
+            prefer_binds: strict,
+            strict,
+        };
         let rendered_statements = render_recipe_statements(
             &recipe.id,
             &prepared_queries,
             &schema,
             placeholder_types.as_ref(),
+            render_options,
         )?;
+        let sql_statements: Vec<&str> = rendered_statements
+            .iter()
+            .map(|(_, rendered)| rendered.sql.as_str())
+            .collect();
+        let sql_hash = hash_executed_sql(&sql_statements);
         let (steps, executed, failed) =
             execute_recipe_statements(self, params, sql_parameter_types, rendered_statements)
                 .await?;
         let response = build_run_recipe_response(
             &recipe.id,
             &selected_query_names,
+            &analysis_ids,
+            &sql_hash,
+            &self.manifest_sha256,
             &schema,
             steps,
             executed,
@@ -354,8 +395,12 @@ impl ManifestSearch {
         recipe: &RecipeRecord,
         provided_parameters: Option<&HashMap<String, JsonValue>>,
         placeholder_types: Option<&HashMap<String, String>>,
+        strict: bool,
     ) -> Result<RecipeParameterSchema> {
         let prepared_queries = self.prepare_recipe_queries(&recipe.queries)?;
+        if strict {
+            validate_prepared_recipe_strict(&recipe.id, &prepared_queries)?;
+        }
         let aggregated_specs = aggregate_parameter_specs(
             prepared_queries
                 .iter()
@@ -401,7 +446,7 @@ impl ManifestSearch {
                 let Some(value) = effective_parameters.get(&spec.key) else {
                     continue;
                 };
-                if let Err(err) = coerce_placeholder_value(value, &expected_type, false) {
+                if let Err(err) = coerce_placeholder_value(value, &expected_type, None, false) {
                     type_mismatches.push(serde_json::json!({
                         "query_name": prepared.query.name,
                         "parameter": spec.name,
@@ -502,7 +547,8 @@ fn render_recipe_statements<'a>(
     prepared_queries: &'a [PreparedRecipeQuery],
     schema: &RecipeParameterSchema,
     placeholder_types: Option<&HashMap<String, String>>,
-) -> Result<Vec<(&'a PreparedRecipeQuery, String)>> {
+    render_options: PlaceholderRenderOptions,
+) -> Result<Vec<(&'a PreparedRecipeQuery, RenderedPlaceholderSql)>> {
     let mut rendered_statements = Vec::with_capacity(prepared_queries.len());
     for prepared in prepared_queries {
         rendered_statements.push((
@@ -512,6 +558,7 @@ fn render_recipe_statements<'a>(
                 prepared,
                 &schema.effective_parameters,
                 placeholder_types,
+                render_options,
             )?,
         ));
     }
@@ -522,15 +569,21 @@ async fn execute_recipe_statements(
     searcher: &ManifestSearch,
     params: &RunRecipeParams,
     sql_parameter_types: Option<HashMap<String, String>>,
-    rendered_statements: Vec<(&PreparedRecipeQuery, String)>,
+    rendered_statements: Vec<(&PreparedRecipeQuery, RenderedPlaceholderSql)>,
 ) -> Result<(Vec<JsonValue>, usize, usize)> {
     let mut steps = Vec::new();
     let mut executed = 0usize;
     let mut failed = 0usize;
 
-    for (prepared, statement) in rendered_statements {
+    for (prepared, rendered) in rendered_statements {
         let query = &prepared.query;
-        let exec_params = recipe_execute_params(params, &statement, sql_parameter_types.clone());
+        let statement = rendered.sql;
+        let exec_params = recipe_execute_params(
+            params,
+            &statement,
+            sql_parameter_types.clone(),
+            &rendered.bind_parameters,
+        );
         executed = executed.saturating_add(1);
 
         match searcher.execute_sql(&exec_params).await {
@@ -562,7 +615,15 @@ fn recipe_execute_params(
     params: &RunRecipeParams,
     statement: &str,
     sql_parameter_types: Option<HashMap<String, String>>,
+    bind_parameters: &HashMap<String, JsonValue>,
 ) -> ExecuteSqlParams {
+    let mut parameters = params.parameters.clone();
+    if !bind_parameters.is_empty() {
+        let map = parameters.get_or_insert_with(HashMap::new);
+        for (key, value) in bind_parameters {
+            map.insert(key.clone(), value.clone());
+        }
+    }
     ExecuteSqlParams {
         statement: statement.to_string(),
         warehouse_id: None,
@@ -575,7 +636,7 @@ fn recipe_execute_params(
         wait_timeout_s: params.wait_timeout_s,
         poll_interval_ms: params.poll_interval_ms,
         max_poll_seconds: params.max_poll_seconds,
-        parameters: params.parameters.clone(),
+        parameters,
         parameter_types: sql_parameter_types,
         fetch_all_chunks: params.fetch_all_chunks,
         max_chunks: params.max_chunks,
@@ -622,9 +683,13 @@ fn recipe_error_step(
     JsonValue::Object(step)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_run_recipe_response(
     recipe_id: &str,
     selected_query_names: &[String],
+    analysis_ids: &[String],
+    sql_hash: &str,
+    manifest_sha256: &str,
     schema: &RecipeParameterSchema,
     steps: Vec<JsonValue>,
     executed: usize,
@@ -632,6 +697,9 @@ fn build_run_recipe_response(
 ) -> JsonValue {
     let mut response = serde_json::json!({
         "recipe_id": recipe_id,
+        "manifest_sha256": manifest_sha256,
+        "analysis_ids": analysis_ids,
+        "sql_hash": sql_hash,
         "executed_queries": executed,
         "failed_queries": failed,
         "stopped_on_error": false,
@@ -656,6 +724,90 @@ fn build_run_recipe_response(
         );
     }
     response
+}
+
+fn recipe_sql_provider(searcher: &ManifestSearch) -> String {
+    let configured = searcher.config().sql_provider.trim();
+    if configured.is_empty() {
+        DEFAULT_SQL_PROVIDER.to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
+fn reject_strict_recipe_type_overrides(
+    strict: bool,
+    context: &str,
+    placeholder_types: Option<&HashMap<String, String>>,
+    legacy_parameter_types: Option<&HashMap<String, String>>,
+) -> Result<()> {
+    if !strict {
+        return Ok(());
+    }
+    let rejected_field = if placeholder_types.is_some_and(|types| !types.is_empty()) {
+        Some("placeholder_types")
+    } else if legacy_parameter_types.is_some_and(|types| !types.is_empty()) {
+        Some("parameter_types")
+    } else {
+        None
+    };
+    if let Some(field) = rejected_field {
+        return Err(DbtNovaError::InvalidParams(format!(
+            "Strict recipe mode forbids runtime placeholder type overrides in {context}: '{field}' is not allowed when DBT_NOVA_RECIPE_STRICT_PARAMS is enabled; declare types in meta.nova.recipe and use sql_parameter_types for SQL bind hints"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_prepared_recipe_strict(
+    recipe_id: &str,
+    prepared_queries: &[PreparedRecipeQuery],
+) -> Result<()> {
+    for prepared in prepared_queries {
+        for spec in &prepared.parameter_specs {
+            if let Some(placeholder_type) = &spec.placeholder_type {
+                ensure_placeholder_type_permitted(
+                    placeholder_type,
+                    true,
+                    &format!(
+                        "recipe '{recipe_id}' query '{}' parameter '{}'",
+                        prepared.query.name, spec.name
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ordered_unique_analysis_ids(prepared_queries: &[PreparedRecipeQuery]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut analysis_ids = Vec::new();
+    for prepared in prepared_queries {
+        if seen.insert(prepared.analysis_unique_id.clone()) {
+            analysis_ids.push(prepared.analysis_unique_id.clone());
+        }
+    }
+    analysis_ids
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn hash_executed_sql(statements: &[&str]) -> String {
+    match statements {
+        [] => sha256_hex(b""),
+        [single] => sha256_hex(single.as_bytes()),
+        many => sha256_hex(many.join("\n").as_bytes()),
+    }
 }
 
 fn recipe_parameter_contract_details(recipe_id: &str, schema: &RecipeParameterSchema) -> JsonValue {
@@ -694,6 +846,7 @@ fn build_recipe_query_payloads(
     schema: &RecipeParameterSchema,
     include_sql: bool,
     placeholder_types: Option<&HashMap<String, String>>,
+    render_options: PlaceholderRenderOptions,
 ) -> Result<Vec<JsonValue>> {
     let mut query_payloads = Vec::with_capacity(prepared_queries.len());
     for prepared in prepared_queries {
@@ -761,12 +914,16 @@ fn build_recipe_query_payloads(
         if include_sql {
             obj.insert(
                 "sql".to_string(),
-                JsonValue::String(render_recipe_query_sql(
-                    recipe_id,
-                    prepared,
-                    &schema.effective_parameters,
-                    placeholder_types,
-                )?),
+                JsonValue::String(
+                    render_recipe_query_sql(
+                        recipe_id,
+                        prepared,
+                        &schema.effective_parameters,
+                        placeholder_types,
+                        render_options,
+                    )?
+                    .sql,
+                ),
             );
         }
         query_payloads.push(JsonValue::Object(obj));
@@ -1412,7 +1569,8 @@ fn render_recipe_query_sql(
     prepared: &PreparedRecipeQuery,
     parameters: &HashMap<String, JsonValue>,
     parameter_types: Option<&HashMap<String, String>>,
-) -> Result<String> {
+    render_options: PlaceholderRenderOptions,
+) -> Result<RenderedPlaceholderSql> {
     ensure_recipe_query_executable(recipe_id, prepared)?;
 
     if parameters.is_empty() && contains_query_placeholders(&prepared.base_sql) {
@@ -1423,9 +1581,17 @@ fn render_recipe_query_sql(
     }
 
     if parameter_types.is_some() || !parameters.is_empty() {
-        apply_runtime_parameter_substitution(&prepared.base_sql, parameters, parameter_types)
+        render_placeholder_sql(
+            &prepared.base_sql,
+            parameters,
+            parameter_types,
+            render_options,
+        )
     } else {
-        Ok(prepared.base_sql.clone())
+        Ok(RenderedPlaceholderSql {
+            sql: prepared.base_sql.clone(),
+            bind_parameters: HashMap::new(),
+        })
     }
 }
 

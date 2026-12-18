@@ -179,6 +179,7 @@
   "metrics_enabled": true,
   "models_artifact_uri": "",
   "provenance_stale_after_days": 30,
+  "recipe_strict_params": false,
   "recipes_dir": "analyses/recipes",
   "result_profile": "standard",
   "runtime_preset": "local-dev",

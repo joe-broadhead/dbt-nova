@@ -53,10 +53,44 @@ impl DuckDbPoolKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DuckDbFileFingerprint {
+    len: u64,
+    modified_nanos: u128,
+    inode: u64,
+}
+
+fn duckdb_file_fingerprint(path: &Path) -> Option<DuckDbFileFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| {
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_nanos())
+        })
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(DuckDbFileFingerprint {
+        len: metadata.len(),
+        modified_nanos,
+        inode,
+    })
+}
+
 #[derive(Debug)]
 struct DuckDbPoolState {
     idle: Vec<Connection>,
     created: usize,
+    evicted: bool,
 }
 
 impl DuckDbPoolState {
@@ -64,6 +98,7 @@ impl DuckDbPoolState {
         Self {
             idle: Vec::new(),
             created: 0,
+            evicted: false,
         }
     }
 }
@@ -74,17 +109,37 @@ struct DuckDbConnectionPool {
     max_size: usize,
     slots: Arc<Semaphore>,
     state: StdMutex<DuckDbPoolState>,
+    file_fingerprint: Option<DuckDbFileFingerprint>,
 }
 
 impl DuckDbConnectionPool {
-    fn new(config: DuckDbConfig, max_size: usize) -> Self {
+    fn new(
+        config: DuckDbConfig,
+        max_size: usize,
+        file_fingerprint: Option<DuckDbFileFingerprint>,
+    ) -> Self {
         let effective_max_size = max_size.max(1);
         Self {
             config,
             max_size: effective_max_size,
             slots: Arc::new(Semaphore::new(effective_max_size)),
             state: StdMutex::new(DuckDbPoolState::new()),
+            file_fingerprint,
         }
+    }
+
+    fn evict(&self) {
+        let idle_connections = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.evicted = true;
+            let idle_count = state.idle.len();
+            state.created = state.created.saturating_sub(idle_count);
+            std::mem::take(&mut state.idle)
+        };
+        drop(idle_connections);
     }
 
     async fn acquire_slot(&self) -> Result<OwnedSemaphorePermit> {
@@ -99,6 +154,11 @@ impl DuckDbConnectionPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.evicted {
+            return Err(duckdb_runtime_error(
+                "DuckDB connection pool has been evicted",
+            ));
+        }
         if let Some(connection) = state.idle.pop() {
             return Ok(connection);
         }
@@ -128,11 +188,13 @@ impl DuckDbConnectionPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.idle.len() < self.max_size {
+        if !state.evicted && state.idle.len() < self.max_size {
             state.idle.push(connection);
             return;
         }
         state.created = state.created.saturating_sub(1);
+        drop(state);
+        drop(connection);
     }
 }
 
@@ -202,24 +264,60 @@ fn duckdb_pool_max_size() -> usize {
 async fn cached_duckdb_pool(config: &DuckDbConfig) -> Arc<DuckDbConnectionPool> {
     let key = DuckDbPoolKey::from_config(config);
     let registry = duckdb_pool_registry();
+    let file_fingerprint = duckdb_file_fingerprint(&config.path);
 
     {
         let guard = registry.read().await;
-        if let Some(pool) = guard.get(&key) {
+        if let Some(pool) = guard.get(&key)
+            && pool.file_fingerprint == file_fingerprint
+        {
             return Arc::clone(pool);
         }
     }
 
     let mut guard = registry.write().await;
     if let Some(pool) = guard.get(&key) {
-        return Arc::clone(pool);
+        if pool.file_fingerprint == file_fingerprint {
+            return Arc::clone(pool);
+        }
+        if let Some(stale_pool) = guard.remove(&key) {
+            stale_pool.evict();
+        }
     }
     let pool = Arc::new(DuckDbConnectionPool::new(
         config.clone(),
         duckdb_pool_max_size(),
+        file_fingerprint,
     ));
     guard.insert(key, Arc::clone(&pool));
     pool
+}
+
+/// Evict every cached `DuckDB` pool and drop idle connections.
+///
+/// Use this during manifest or database reloads so local atomic `DuckDB` file
+/// swaps do not hit file-lock errors.
+pub async fn evict_duckdb_pools() {
+    let mut guard = duckdb_pool_registry().write().await;
+    for (_, pool) in guard.drain() {
+        pool.evict();
+    }
+}
+
+/// Evict the cached `DuckDB` pool for a specific database file path.
+pub async fn evict_duckdb_pool(path: &Path) {
+    let canonical = std::fs::canonicalize(path).ok();
+    let mut guard = duckdb_pool_registry().write().await;
+    let keys: Vec<DuckDbPoolKey> = guard
+        .keys()
+        .filter(|key| key.path == path || canonical.as_ref().is_some_and(|path| path == &key.path))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(pool) = guard.remove(&key) {
+            pool.evict();
+        }
+    }
 }
 
 fn validate_duckdb_path(path: &Path) -> Result<()> {
@@ -1104,8 +1202,9 @@ impl SqlProvider for DuckDbProvider {
 #[cfg(test)]
 mod tests {
     use super::{
-        DuckDbConfig, build_bind_values, catalog_preflight_statement,
-        configuration_failure_preflight_payload, missing_configuration_preflight_payload,
+        DuckDbConfig, DuckDbConnectionPool, build_bind_values, cached_duckdb_pool,
+        catalog_preflight_statement, configuration_failure_preflight_payload,
+        duckdb_file_fingerprint, evict_duckdb_pool, missing_configuration_preflight_payload,
         normalize_preflight_relation, relation_preflight_statement, resolve_duckdb_pool_max_size,
         rewrite_named_parameters, schema_preflight_statement, time64_to_iso,
     };
@@ -1113,6 +1212,7 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     #[test]
     fn rewrite_named_parameters_replaces_in_order() {
@@ -1274,6 +1374,59 @@ mod tests {
     fn resolve_duckdb_pool_max_size_clamps_zero_to_one() {
         assert_eq!(resolve_duckdb_pool_max_size(Some(0), None), 1);
         assert_eq!(resolve_duckdb_pool_max_size(None, Some(0)), 1);
+    }
+
+    #[test]
+    fn evict_marks_pool_and_drops_idle_connections() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("pool.duckdb");
+        duckdb::Connection::open(&db_path).expect("create duckdb file");
+        let config = DuckDbConfig {
+            path: db_path.clone(),
+            file_search_path: None,
+            allow_external_access: false,
+        };
+        let pool = DuckDbConnectionPool::new(config, 2, duckdb_file_fingerprint(&db_path));
+        let connection = pool.checkout_connection().expect("checkout");
+        pool.return_connection(connection);
+        {
+            let state = pool.state.lock().expect("state");
+            assert_eq!(state.idle.len(), 1);
+            assert_eq!(state.created, 1);
+        }
+        pool.evict();
+        {
+            let state = pool.state.lock().expect("state");
+            assert!(state.evicted);
+            assert_eq!(state.idle.len(), 0);
+            assert_eq!(state.created, 0);
+        }
+        assert!(pool.checkout_connection().is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_pool_is_replaced_after_atomic_file_swap() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("swap.duckdb");
+        duckdb::Connection::open(&db_path).expect("create original duckdb file");
+        let config = DuckDbConfig {
+            path: db_path.clone(),
+            file_search_path: None,
+            allow_external_access: false,
+        };
+        let original = cached_duckdb_pool(&config).await;
+
+        let replacement_path = temp_dir.path().join("swap.new.duckdb");
+        duckdb::Connection::open(&replacement_path).expect("create replacement duckdb file");
+        std::fs::rename(&replacement_path, &db_path).expect("atomic swap");
+
+        let replacement = cached_duckdb_pool(&config).await;
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(
+            original.state.lock().expect("state").evicted,
+            "stale pool should be marked evicted"
+        );
+        evict_duckdb_pool(&db_path).await;
     }
 
     #[test]

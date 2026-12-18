@@ -310,6 +310,16 @@ fn is_sql_provider_configuration_error(provider_name: &str, message: &str) -> bo
         ]
         .iter()
         .any(|needle| lower.contains(needle)),
+        "postgres" => [
+            "dbt_nova_postgres",
+            "postgres host",
+            "postgres user",
+            "postgres database",
+            "postgres url",
+            "postgresql configuration",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle)),
         _ => false,
     }
 }
@@ -323,7 +333,9 @@ fn strip_sql_provider_error_prefixes(message: &str) -> String {
             .or_else(|| detail.strip_prefix("Databricks error: "))
             .or_else(|| detail.strip_prefix("BigQuery error: "))
             .or_else(|| detail.strip_prefix("DuckDB error: "))
-            .or_else(|| detail.strip_prefix("Snowflake error: "));
+            .or_else(|| detail.strip_prefix("Snowflake error: "))
+            .or_else(|| detail.strip_prefix("PostgreSQL configuration error: "))
+            .or_else(|| detail.strip_prefix("PostgreSQL error: "));
         match stripped {
             Some(next) => detail = next.trim(),
             None => return detail.to_string(),
@@ -483,6 +495,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_configuration_error_explains_postgres_setup() {
+        let config = DbtNovaConfig {
+            sql_provider: "postgres".to_string(),
+            ..DbtNovaConfig::default()
+        };
+        let err = sql_provider_configuration_error(
+            &config,
+            "postgres",
+            DbtNovaError::InvalidParams(
+                "PostgreSQL configuration error: DBT_NOVA_POSTGRES_HOST is required when DBT_NOVA_SQL_PROVIDER=postgres"
+                    .to_string(),
+            ),
+        );
+        let message = err.to_string();
+        assert!(message.contains("configured `sql_provider=postgres`"));
+        assert!(message.contains("DBT_NOVA_POSTGRES_HOST"));
+        assert!(message.contains("postgres"));
+    }
+
+    #[test]
     fn provider_configuration_error_explains_default_selection() {
         let config = DbtNovaConfig::default();
         let err = sql_provider_configuration_error(
@@ -498,7 +530,10 @@ mod tests {
         assert!(message.contains("default `databricks`"));
         assert!(message.contains("DATABRICKS_HOST environment variable not set"));
         assert!(message.contains("DBT_NOVA_SQL_PROVIDER"));
-        assert!(message.contains("Available providers: databricks, bigquery, duckdb, snowflake"));
+        assert!(
+            message
+                .contains("Available providers: databricks, bigquery, duckdb, snowflake, postgres")
+        );
         assert!(!message.contains("Databricks error: Databricks error"));
     }
 

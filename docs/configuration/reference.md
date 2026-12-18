@@ -68,6 +68,7 @@ see [Modes & Combinations](../getting-started/modes-and-combinations.md).
 - `DBT_NOVA_S3_MODE` – S3 fetch mode (`https` or `sdk`, default: `https`)
 - `DBT_NOVA_GCS_MODE` – GCS fetch mode (`https` or `sdk`, default: `https`)
 - `DBT_NOVA_RECIPES_DIR` – manifest `original_file_path` prefix used to discover recipe `analysis` nodes (default: `analyses/recipes`). Recipe SQL is resolved from manifest `compiled_code` (or `raw_code` fallback). Recipes are documented in [Analysis Recipes](../features/recipes.md).
+- `DBT_NOVA_RECIPE_STRICT_PARAMS` – strict recipe parameter mode (`true`|`false`, default: `false`; enabled by `hosted-discovery` and `hosted-sql-trusted` presets). Forbids raw SQL placeholder types, rejects runtime `placeholder_types`/`parameter_types` overrides, and prefers SQL bind parameters where the provider supports them.
 - `DBT_NOVA_LOG` / `RUST_LOG` – enable logs to stderr (e.g., `info`, `debug`, `trace`)
 - `DBT_NOVA_LOG_FORMAT` – log output format when logging is enabled (`human` or `json`, default: `human`; JSON logs are newline-delimited and include request correlation fields for hosted HTTP requests)
 - `DBT_NOVA_DISABLE_TOOL_SCHEMAS` – strip JSON schema hints from MCP tools (useful for strict clients like Gemini; see [MCP Clients](../getting-started/mcp-clients.md))
@@ -85,7 +86,7 @@ see [Modes & Combinations](../getting-started/modes-and-combinations.md).
 - `DBT_NOVA_MCP_ENABLE_MANIFEST_WARM` – allow MCP/`tool call` `warm_manifest` semantic cache writes
 - `DBT_NOVA_EVAL_UNSAFE_WRITE_RAW_PROVIDER_LOGS` – opt in to raw provider transcript artifacts during agent eval debugging; unsafe for shared CI or untrusted environments
 - `DBT_NOVA_TRACE_MAX_BYTES` – maximum local trace JSONL bytes that trace inspect, summarize, redact, replay, and eval trace readers will process before failing closed (default: `67108864`)
-- `DBT_NOVA_SQL_PROVIDER` – SQL backend for `execute_sql` (`databricks`, `bigquery`, `snowflake`, or `duckdb`, default: `databricks`)
+- `DBT_NOVA_SQL_PROVIDER` – SQL backend for `execute_sql` (`databricks`, `bigquery`, `snowflake`, `duckdb`, or `postgres`, default: `databricks`)
 - `DBT_NOVA_GCP_PROJECT_ID` – shared Google project id alias (used by BigQuery fallback resolution)
 - `DBT_NOVA_GCP_ACCESS_TOKEN` – shared Google OAuth access token alias (used by BigQuery fallback resolution)
 - `DBT_NOVA_BIGQUERY_PROJECT_ID` – BigQuery project id when `DBT_NOVA_SQL_PROVIDER=bigquery` (falls back to `DBT_NOVA_GCP_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT_ID`)
@@ -121,7 +122,16 @@ see [Modes & Combinations](../getting-started/modes-and-combinations.md).
 - `DBT_NOVA_DUCKDB_PATH` – required DuckDB database file when `DBT_NOVA_SQL_PROVIDER=duckdb`
 - `DBT_NOVA_DUCKDB_FILE_SEARCH_PATH` – optional DuckDB `file_search_path` and `allowed_directories` bound used only when `DBT_NOVA_DUCKDB_ALLOW_EXTERNAL_ACCESS=true`
 - `DBT_NOVA_DUCKDB_ALLOW_EXTERNAL_ACCESS` – opt in to connection-level DuckDB external access for trusted file-backed database objects under the configured `DBT_NOVA_DUCKDB_FILE_SEARCH_PATH` (`true`|`false`, default: `false`); ad-hoc file-scan functions in `execute_sql` text remain rejected
-- `DBT_NOVA_DUCKDB_POOL_MAX_SIZE` – optional max pooled DuckDB connections per `(duckdb_path,file_search_path,external_access)` key (default: falls back to `DBT_NOVA_SQL_MAX_CONCURRENT`, then `10`)
+- `DBT_NOVA_DUCKDB_POOL_MAX_SIZE` – optional max pooled DuckDB connections per `(duckdb_path,file_search_path,external_access)` key (default: falls back to `DBT_NOVA_SQL_MAX_CONCURRENT`, then `10`). Pools are evicted on manifest reload and when the DuckDB file identity changes (atomic swap), releasing idle file handles.
+- `DBT_NOVA_POSTGRES_URL` – optional `postgres://` connection URL when `DBT_NOVA_SQL_PROVIDER=postgres`; alternative to the component variables below. Provide credentials via the URL or component variables and never log them.
+- `DBT_NOVA_POSTGRES_HOST` – PostgreSQL host when `DBT_NOVA_SQL_PROVIDER=postgres` and `DBT_NOVA_POSTGRES_URL` is unset (required in component mode)
+- `DBT_NOVA_POSTGRES_PORT` – PostgreSQL port in component mode (default: `5432`)
+- `DBT_NOVA_POSTGRES_USER` – PostgreSQL user in component mode (default: `postgres`)
+- `DBT_NOVA_POSTGRES_DB` – PostgreSQL database in component mode (default: `postgres`; `DBT_NOVA_POSTGRES_DATABASE` is also accepted)
+- `DBT_NOVA_POSTGRES_PASSWORD` – PostgreSQL password in component mode (prefer `DBT_NOVA_POSTGRES_PASSWORD_FILE`)
+- `DBT_NOVA_POSTGRES_PASSWORD_FILE` – path to a PostgreSQL password file in component mode
+- `DBT_NOVA_POSTGRES_CONNECT_TIMEOUT_S` – PostgreSQL connection timeout in seconds (default: `10`)
+- `DBT_NOVA_POSTGRES_STATEMENT_TIMEOUT_S` – default PostgreSQL `statement_timeout` in seconds when caller omits `wait_timeout_s` (default: `60`). Execution runs in a read-only transaction (`SET TRANSACTION READ ONLY`) with existing row/byte caps.
 - `DATABRICKS_HOST` – Databricks workspace URL for `dbfs://` manifests and `execute_sql`
 - `DATABRICKS_ACCESS_TOKEN` – Databricks access token for `dbfs://` and `execute_sql`
 
