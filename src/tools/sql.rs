@@ -6,211 +6,21 @@ use crate::error::{DbtNovaError, Result};
 use crate::manifest::search::ManifestSearch;
 use crate::params::ExecuteSqlParams;
 use crate::warehouse::{available_sql_provider_names, resolve_sql_provider};
-use sqlparser::ast::{Expr, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
-use sqlparser::dialect::{GenericDialect, SnowflakeDialect};
-use sqlparser::parser::Parser;
-use std::ops::ControlFlow;
 use tracing::{instrument, warn};
 
 const PROVIDER_DEFAULT_ROW_LIMIT: u64 = 1_000;
 const PROVIDER_DEFAULT_BYTE_LIMIT: u64 = 25_000_000;
 const PROVIDER_DEFAULT_MAX_CHUNKS: usize = 50;
-const DUCKDB_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &[
-    "csv_scan",
-    "delta_scan",
-    "glob",
-    "iceberg_scan",
-    "parquet_scan",
-    "read_blob",
-    "read_csv",
-    "read_csv_auto",
-    "read_file",
-    "read_json",
-    "read_json_auto",
-    "read_json_objects",
-    "read_json_objects_auto",
-    "read_ndjson",
-    "read_ndjson_auto",
-    "read_ndjson_objects",
-    "read_ndjson_objects_auto",
-    "read_parquet",
-    "read_text",
-];
 
 /// Validate SQL statements for a specific provider dialect.
+///
+/// The policy lives in [`crate::sql_policy`] and is shared by every SQL
+/// execution path (`execute_sql`, `run_recipe`, and CLI tool calls).
 ///
 /// # Errors
 /// Returns an error if the statement is empty, invalid, or not permitted.
 pub fn validate_sql_statement_for_provider(statement: &str, provider: &str) -> Result<()> {
-    if statement.trim().is_empty() {
-        return Err(DbtNovaError::InvalidParams(
-            "statement cannot be empty".to_string(),
-        ));
-    }
-
-    macro_rules! reject_statement {
-        ($message:expr) => {
-            return Err(DbtNovaError::InvalidParams($message.to_string()));
-        };
-    }
-
-    let ast = if provider.eq_ignore_ascii_case("snowflake") {
-        let dialect = SnowflakeDialect {};
-        Parser::parse_sql(&dialect, statement)
-    } else {
-        let dialect = GenericDialect {};
-        Parser::parse_sql(&dialect, statement)
-    }
-    .map_err(|e| DbtNovaError::InvalidParams(format!("Invalid SQL syntax: {e}")))?;
-
-    if ast.len() != 1 {
-        reject_statement!("execute_sql does not support multi-statement requests");
-    }
-
-    let deny_duckdb_external_access =
-        provider.eq_ignore_ascii_case("duckdb") || provider.eq_ignore_ascii_case("generic");
-
-    for stmt in &ast {
-        match stmt {
-            Statement::Query(query) => {
-                validate_query_body_is_read_only(query)?;
-                if deny_duckdb_external_access {
-                    validate_no_duckdb_external_access(stmt)?;
-                }
-            }
-            Statement::Explain { statement, .. } => {
-                if let Statement::Query(query) = statement.as_ref() {
-                    validate_query_body_is_read_only(query)?;
-                    if deny_duckdb_external_access {
-                        validate_no_duckdb_external_access(statement.as_ref())?;
-                    }
-                } else {
-                    reject_statement!("Only EXPLAIN SELECT statements are allowed");
-                }
-            }
-            Statement::Drop { .. } => {
-                reject_statement!("DROP statements are not allowed");
-            }
-            Statement::Delete { .. } => {
-                reject_statement!("DELETE statements are not allowed");
-            }
-            Statement::Truncate { .. } => {
-                reject_statement!("TRUNCATE statements are not allowed");
-            }
-            Statement::Insert { .. } => {
-                reject_statement!("INSERT statements are not allowed");
-            }
-            Statement::Update { .. } => {
-                reject_statement!("UPDATE statements are not allowed");
-            }
-            Statement::CreateTable { .. } | Statement::CreateView { .. } => {
-                reject_statement!("CREATE statements are not allowed");
-            }
-            Statement::AlterTable { .. } => {
-                reject_statement!("ALTER statements are not allowed");
-            }
-            _ => {
-                reject_statement!("Statement type not allowed: only SELECT queries permitted");
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_query_body_is_read_only(query: &Query) -> Result<()> {
-    if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            validate_query_body_is_read_only(&cte.query)?;
-        }
-    }
-
-    validate_set_expr_is_read_only(&query.body)
-}
-
-fn validate_set_expr_is_read_only(set_expr: &SetExpr) -> Result<()> {
-    match set_expr {
-        SetExpr::Select(select) => {
-            if select.into.is_some() {
-                return Err(DbtNovaError::InvalidParams(
-                    "SELECT INTO statements are not allowed".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        SetExpr::Query(query) => validate_query_body_is_read_only(query),
-        SetExpr::SetOperation { left, right, .. } => {
-            validate_set_expr_is_read_only(left)?;
-            validate_set_expr_is_read_only(right)
-        }
-        SetExpr::Values(_) | SetExpr::Table(_) => Ok(()),
-        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => Err(
-            DbtNovaError::InvalidParams("Only read-only SELECT queries are allowed".to_string()),
-        ),
-    }
-}
-
-struct DuckDbExternalAccessVisitor;
-
-impl Visitor for DuckDbExternalAccessVisitor {
-    type Break = String;
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Function(function) = expr
-            && let Some(function_name) = blocked_duckdb_external_function(&function.name)
-        {
-            return ControlFlow::Break(duckdb_external_access_message(function_name));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<Self::Break> {
-        match table_factor {
-            TableFactor::Table {
-                name,
-                args: Some(_),
-                ..
-            }
-            | TableFactor::Function { name, .. } => {
-                if let Some(function_name) = blocked_duckdb_external_function(name) {
-                    return ControlFlow::Break(duckdb_external_access_message(function_name));
-                }
-            }
-            TableFactor::TableFunction { expr, .. } => {
-                if let Expr::Function(function) = expr
-                    && let Some(function_name) = blocked_duckdb_external_function(&function.name)
-                {
-                    return ControlFlow::Break(duckdb_external_access_message(function_name));
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn validate_no_duckdb_external_access(statement: &Statement) -> Result<()> {
-    let mut visitor = DuckDbExternalAccessVisitor;
-    match statement.visit(&mut visitor) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(message) => Err(DbtNovaError::InvalidParams(message)),
-    }
-}
-
-fn blocked_duckdb_external_function(name: &ObjectName) -> Option<&'static str> {
-    let leaf = name
-        .0
-        .iter()
-        .rev()
-        .find_map(|part| part.as_ident().map(|ident| ident.value.as_str()))?;
-    DUCKDB_EXTERNAL_ACCESS_FUNCTIONS
-        .iter()
-        .copied()
-        .find(|blocked| leaf.eq_ignore_ascii_case(blocked))
-}
-
-fn duckdb_external_access_message(function_name: &str) -> String {
-    format!("DuckDB external file access function '{function_name}' is not allowed in execute_sql")
+    crate::sql_policy::validate_sql(statement, provider)
 }
 
 impl ManifestSearch {
@@ -226,6 +36,11 @@ impl ManifestSearch {
     pub async fn execute_sql(&self, params: &ExecuteSqlParams) -> Result<JsonValue> {
         let bounded = self.apply_sql_limits(params);
         let provider = resolve_sql_provider(self.config())?;
+        // Evaluate the statement policy before touching provider configuration:
+        // a denied statement must never depend on warehouse availability.
+        if !bounded.preflight_only {
+            validate_sql_statement_for_provider(bounded.statement.trim(), provider.name())?;
+        }
         provider
             .validate_runtime(self.config())
             .map_err(|err| sql_provider_configuration_error(self.config(), provider.name(), err))?;
@@ -234,8 +49,6 @@ impl ManifestSearch {
                 sql_provider_configuration_error(self.config(), provider.name(), err)
             });
         }
-        let statement = bounded.statement.trim();
-        validate_sql_statement_for_provider(statement, provider.name())?;
         provider
             .execute(&bounded)
             .await
@@ -614,7 +427,7 @@ mod tests {
             let err = validate_sql_statement_for_provider(sql, "duckdb")
                 .expect_err("DuckDB file scan functions should be rejected");
             assert!(
-                err.to_string().contains("external file access"),
+                err.to_string().contains("external access"),
                 "unexpected error for {sql}: {err}"
             );
         }

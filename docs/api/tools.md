@@ -1272,6 +1272,13 @@ Optional:
 Notes:
 - `row_limit`, `byte_limit`, `max_chunks`, and `max_poll_seconds` are clamped by server config.
 - `poll_interval_ms` is raised to a configured minimum when too low.
+- The read-only statement policy is layered and runs before provider configuration:
+  one `SELECT`/`EXPLAIN` statement is accepted; DML/DDL, multi-statement
+  requests, `SELECT INTO`, `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`, locking reads
+  (`FOR UPDATE`/`FOR SHARE`), DuckDB file scans, Databricks `READ_FILES`,
+  BigQuery `EXTERNAL_QUERY`, and Snowflake `SYSTEM$*` functions are rejected
+  before the warehouse is called. Unknown UDFs are not blocked by name;
+  provider ACLs remain authoritative.
 - Provider configuration failures name the selected/default provider, mention
   `DBT_NOVA_SQL_PROVIDER`/`sql_provider`, and list available providers so
   missing Databricks defaults can be distinguished from an intentional BigQuery,
