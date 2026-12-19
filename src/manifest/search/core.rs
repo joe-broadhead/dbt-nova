@@ -736,6 +736,12 @@ impl ManifestSearchHandle {
         }
     }
 
+    /// Snapshot the current configuration without requiring a loaded manifest.
+    #[must_use]
+    pub async fn config_snapshot(&self) -> DbtNovaConfig {
+        self.config.read().await.clone()
+    }
+
     /// Get the active manifest instance or return an error when unavailable.
     ///
     /// # Errors

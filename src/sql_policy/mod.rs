@@ -30,6 +30,14 @@ use sqlparser::parser::Parser;
 
 use crate::error::{DbtNovaError, Result};
 
+/// Version marker for the read-only statement policy.
+///
+/// Bump this when the accepted statement surface or denial rules change.
+///
+/// v3 adds PostgreSQL and expanded provider external-access rules and removes
+/// verbatim parser errors from denials.
+pub(crate) const STATEMENT_POLICY_VERSION: &str = "nova.sql.read_only/v3";
+
 use denial::ReadOnlyDenial;
 
 /// Provider families that carry distinct read-only rules.

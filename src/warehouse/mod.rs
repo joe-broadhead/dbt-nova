@@ -15,6 +15,69 @@ pub mod postgres;
 pub(crate) mod preflight;
 pub mod snowflake;
 
+/// What Nova can prove about a provider's read-only behaviour.
+///
+/// `Declared` means Nova only checks the statement shape; the warehouse
+/// credential decides whether writes are possible. `Enforced` means Nova
+/// controls the execution surface itself (for example a read-only `DuckDB`
+/// connection) and the statement policy is an additional layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOnlyPosture {
+    Declared,
+    Enforced,
+}
+
+impl ReadOnlyPosture {
+    /// Stable lower-case label used in health payloads.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Enforced => "enforced",
+        }
+    }
+}
+
+/// External-access state reported for a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAccess {
+    Disabled,
+    Enabled,
+    OperatorManaged,
+}
+
+impl ExternalAccess {
+    /// Stable lower-case label used in health payloads.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+            Self::OperatorManaged => "operator_managed",
+        }
+    }
+}
+
+/// Provider read-only capability snapshot.
+#[derive(Debug, Clone)]
+pub struct ReadOnlyCapability {
+    pub posture: ReadOnlyPosture,
+    pub basis: Vec<&'static str>,
+    pub external_access: ExternalAccess,
+}
+
+impl ReadOnlyCapability {
+    /// Conservative default for warehouse providers.
+    #[must_use]
+    pub fn declared() -> Self {
+        Self {
+            posture: ReadOnlyPosture::Declared,
+            basis: vec!["statement_policy_only", "credential_scope_operator_managed"],
+            external_access: ExternalAccess::OperatorManaged,
+        }
+    }
+}
+
 pub trait SqlProvider: Send + Sync {
     fn name(&self) -> &'static str;
     /// Validate runtime conditions that are not part of provider selection.
@@ -24,6 +87,13 @@ pub trait SqlProvider: Send + Sync {
     /// for the resolved server runtime.
     fn validate_runtime(&self, _config: &DbtNovaConfig) -> Result<()> {
         Ok(())
+    }
+    /// Describe the read-only guarantee this provider can establish.
+    ///
+    /// The default is deliberately conservative: Nova checks the statement
+    /// shape, but the warehouse credential remains authoritative.
+    fn read_only_capability(&self, _config: &DbtNovaConfig) -> ReadOnlyCapability {
+        ReadOnlyCapability::declared()
     }
     fn execute<'a>(
         &'a self,
@@ -99,6 +169,25 @@ pub fn resolve_sql_provider(config: &DbtNovaConfig) -> Result<&'static dyn SqlPr
         name,
         registry.names().join(", ")
     )))
+}
+
+/// Build the additive `health.sql` block for the configured provider.
+///
+/// Returns `None` when the configured provider cannot be resolved; health must
+/// never fail because of a diagnostics probe.
+#[must_use]
+pub fn sql_read_only_snapshot(config: &DbtNovaConfig) -> Option<JsonValue> {
+    let provider = resolve_sql_provider(config).ok()?;
+    let capability = provider.read_only_capability(config);
+    Some(serde_json::json!({
+        "provider": provider.name(),
+        "read_only": {
+            "posture": capability.posture.as_str(),
+            "statement_policy": crate::sql_policy::STATEMENT_POLICY_VERSION,
+            "basis": capability.basis,
+            "external_access": capability.external_access.as_str(),
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -178,6 +267,67 @@ mod tests {
             Err(err) => panic!("provider resolved: {err}"),
         };
         assert_eq!(provider.name(), "postgres");
+    }
+
+    #[test]
+    fn warehouse_providers_report_declared_posture() {
+        for name in ["databricks", "bigquery", "snowflake"] {
+            let cfg = DbtNovaConfig {
+                sql_provider: name.to_string(),
+                ..DbtNovaConfig::default()
+            };
+            let provider = match resolve_sql_provider(&cfg) {
+                Ok(provider) => provider,
+                Err(err) => panic!("provider resolved: {err}"),
+            };
+            let capability = provider.read_only_capability(&cfg);
+            assert_eq!(capability.posture, ReadOnlyPosture::Declared);
+            assert_eq!(capability.external_access, ExternalAccess::OperatorManaged);
+            assert!(capability.basis.contains(&"statement_policy_only"));
+        }
+    }
+
+    #[test]
+    fn postgres_reports_enforced_transaction_read_only_posture() {
+        let cfg = DbtNovaConfig {
+            sql_provider: "postgres".to_string(),
+            ..DbtNovaConfig::default()
+        };
+        let snapshot = sql_read_only_snapshot(&cfg).expect("snapshot");
+        assert_eq!(snapshot["provider"], serde_json::json!("postgres"));
+        assert_eq!(
+            snapshot["read_only"]["posture"],
+            serde_json::json!("enforced")
+        );
+        assert_eq!(
+            snapshot["read_only"]["external_access"],
+            serde_json::json!("operator_managed")
+        );
+        assert!(
+            snapshot["read_only"]["basis"]
+                .as_array()
+                .is_some_and(|basis| basis.iter().any(|entry| entry == "transaction_read_only"))
+        );
+    }
+
+    #[test]
+    fn sql_read_only_snapshot_reports_provider_and_policy_version() {
+        let cfg = DbtNovaConfig {
+            sql_provider: "databricks".to_string(),
+            ..DbtNovaConfig::default()
+        };
+        let Some(snapshot) = sql_read_only_snapshot(&cfg) else {
+            panic!("snapshot");
+        };
+        assert_eq!(snapshot["provider"], serde_json::json!("databricks"));
+        assert_eq!(
+            snapshot["read_only"]["posture"],
+            serde_json::json!("declared")
+        );
+        assert_eq!(
+            snapshot["read_only"]["statement_policy"],
+            serde_json::json!(crate::sql_policy::STATEMENT_POLICY_VERSION)
+        );
     }
 
     #[test]
