@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added an optional per-call `manifest_id` selector to every manifest-backed
+  tool, with surface grants and lazy scope loading; unknown or disallowed ids
+  fail with structured `INVALID_PARAMS` details.
+
+- Mounted one hosted MCP endpoint per deployment surface
+  (`/mcp/<surface>` plus `/mcp` for the default surface), with isolated MCP
+  sessions and per-surface tool profiles.
+
+- Added the additive top-level `manifest` identity block
+  (`manifest_id`, `surface`, `storage_instance_id`) to MCP data-tool responses
+  and CLI `tool call` / `health check` envelopes.
+
+- Added an opt-in `nova.deploy.yaml` (`nova.deploy/v1`) deployment contract
+  with manifest scopes, stable `manifest_id` values, per-scope SQL limits and
+  provider selection, lazy multi-scope residency with LRU eviction, and
+  surface scope grants, plus a `list_manifests` discovery tool. Legacy env-only
+  mode remains a single `default` scope.
 - Added `health.sql.read_only` posture reporting (`declared` vs `enforced`)
   with evidence and external-access state, so operators can distinguish
   connection-enforced DuckDB reads from statement-only checks on warehouse

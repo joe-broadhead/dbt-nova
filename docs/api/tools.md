@@ -1,6 +1,6 @@
 # Tools Reference
 
-This reference lists the canonical 53-tool MCP catalog, grouped by category.
+This reference lists the canonical 54-tool MCP catalog, grouped by category.
 Runtime exposure is profile-filtered by `DBT_NOVA_TOOL_PROFILE`; the default
 `agent` profile is lean, while `DBT_NOVA_TOOL_PROFILE=all` exposes the full
 catalog for backwards-compatible local/operator use.
@@ -53,6 +53,7 @@ catalog and does not bypass safety gates.
 | [`replay_tool_trace`](#replay_tool_trace) | Stable | ops, all | - |
 | [`show_metadata`](#show_metadata) | Stable | agent, analyst, engineer, governance, ops, all | - |
 | [`health`](#health) | Stable | agent, analyst, engineer, governance, ops, all | - |
+| [`list_manifests`](#list_manifests) | Stable | agent, analyst, engineer, governance, ops, all | - |
 | [`reload_manifest`](#reload_manifest) | StableGated | ops, all | `DBT_NOVA_MCP_ENABLE_MANIFEST_RELOAD` for source, refresh, or storage changes |
 | [`warm_manifest`](#warm_manifest) | StableGated | ops, all | `DBT_NOVA_MCP_ENABLE_MANIFEST_WARM` |
 | [`show_config`](#show_config) | Stable | ops, all | - |
@@ -78,6 +79,12 @@ catalog and does not bypass safety gates.
 | [`execute_sql`](#execute_sql) | StableGated | analyst, engineer, all | tool profile/denylist plus SQL provider controls |
 
 > Tip: use `persona` in `search` to tune ranking (`analyst`, `engineer`, `governance`).
+
+Every manifest-backed tool also accepts an optional `manifest_id` argument.
+Omit it to use the surface default. The id must be configured in
+`nova.deploy.yaml` and allowed by the surface; unknown or disallowed ids fail
+with `INVALID_PARAMS` and a `details.reason` of `manifest_not_found`,
+`manifest_not_allowed_for_surface`, or `manifest_load_failed`.
 
 ## Discovery
 
@@ -1312,7 +1319,8 @@ Includes `manifest_health` diagnostics for lineage metadata quality, including
 models with `ref(...)` calls but no manifest dependencies.
 
 When a SQL provider is configured, `health.sql.read_only` reports the provider,
-the statement policy version, an evidence list, and the external-access state.
+the active `manifest_id`, the statement policy version, an evidence list, and
+the external-access state.
 `posture=enforced` means Nova controls the execution surface (DuckDB);
 `posture=declared` means the warehouse credential is authoritative.
 
@@ -1325,6 +1333,24 @@ valid and allow the configured refresh interval to recover automatically.
 
 ```json
 {"name":"health","arguments":{}}
+```
+
+### `list_manifests`
+List the manifest scopes visible to the current surface.
+
+Returns `surface`, `deployment_contract`, `default_manifest_id`,
+`process_default_manifest_id`, `scope_stats` (`resident_count`,
+`max_resident`, `idle_ttl_secs`), and one entry per scope with
+`manifest_id`, `status` (`resident`/`configured`/`loading`/`failed`/`invalid`),
+`resident`, `storage_instance_id`, `sql_provider`, `read_only_posture`, sanitized
+`source_kind` and `source_hint`, plus `last_error` when a load failed. Restricted
+surfaces reduce `source_hint` to the source kind.
+
+A scope that is configured but not resident is loaded lazily on first use.
+Scopes outside the surface's grants are omitted. The tool takes no arguments.
+
+```json
+{"name":"list_manifests","arguments":{}}
 ```
 
 ### `reload_manifest`

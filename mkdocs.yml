@@ -113,6 +113,7 @@ nav:
   - Configuration:
     - Reference: configuration/reference.md
     - Manifest Sources: configuration/manifest-sources.md
+    - Deployment Scopes: configuration/deployment-file.md
     - Search Defaults: configuration/search-defaults.md
     - Tuning: configuration/tuning.md
   - API:
@@ -151,6 +152,7 @@ nav:
   - Development:
     - Architecture: development/architecture.md
     - Architecture Decisions: development/adrs.md
+    - Read-only SQL Policy: development/read-only-sql-policy.md
     - Hosted Identity Threat Model: development/hosted-identity-threat-model.md
     - Hosted Identity Contract: development/hosted-identity-contract.md
     - Module Size Ratchet: development/module-size-ratchet.md
