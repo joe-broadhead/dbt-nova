@@ -130,7 +130,7 @@ async fn keyword_search_prefers_exact_business_phrase_support() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("unique_id").and_then(JsonValue::as_str),
         Some("model.pkg.mart__customer_cohort_monthly")
@@ -176,7 +176,7 @@ async fn keyword_indicator_search_prefers_exact_metric_phrase() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("indicator_name").and_then(JsonValue::as_str),
         Some("customer_retention_rate")
@@ -597,7 +597,7 @@ async fn test_search_analyst_prefers_canonical_nova_measure_over_dbt_metric_enti
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("unique_id").and_then(JsonValue::as_str),
         Some("model.pkg.fact_orders_canonical")
@@ -697,7 +697,7 @@ async fn test_search_metric_level_canonical_boosts_template_model() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("unique_id").and_then(JsonValue::as_str),
         Some("model.pkg.orders_semantic_templates")
@@ -745,7 +745,7 @@ async fn test_search_indicator_returns_canonical_measure_context() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("indicator_name").and_then(JsonValue::as_str),
         Some("gmv")
@@ -789,7 +789,7 @@ async fn test_search_indicator_prefers_generic_canonical_measure_for_generic_que
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("indicator_name").and_then(JsonValue::as_str),
         Some("gmv")
@@ -802,7 +802,7 @@ async fn test_search_indicator_prefers_generic_canonical_measure_for_generic_que
         .get("parent_groups")
         .and_then(JsonValue::as_array)
         .expect("expected parent_groups");
-    assert!(!parent_groups.is_empty());
+    assert_ne!(parent_groups.len(), 0);
     assert_eq!(
         parent_groups[0]
             .get("parent_unique_id")
@@ -844,7 +844,7 @@ async fn test_search_indicator_returns_metric_with_parent_grain() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("indicator_name").and_then(JsonValue::as_str),
         Some("average_order_value")
@@ -883,7 +883,7 @@ async fn test_indicator_inventory_lists_indicator_context_deterministically() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     let canonical_gmv = indicator_row(&rows, "model.pkg.fact_orders_canonical", "gmv");
     assert_eq!(
         canonical_gmv
@@ -925,7 +925,7 @@ async fn test_indicator_inventory_canonical_only_filters_noncanonical_rows() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert!(
         rows.iter()
             .all(|row| row.get("canonical").and_then(JsonValue::as_bool) == Some(true))
@@ -1286,6 +1286,6 @@ async fn test_governance_persona_gate_policy_can_force_pass_band() {
         .and_then(JsonValue::as_array)
         .cloned()
         .unwrap_or_default();
-    assert!(advisory_reasons.is_empty());
-    assert!(blocking_reasons.is_empty());
+    assert_eq!(advisory_reasons.len(), 0);
+    assert_eq!(blocking_reasons.len(), 0);
 }

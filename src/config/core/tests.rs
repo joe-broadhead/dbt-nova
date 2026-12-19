@@ -190,7 +190,7 @@ fn from_env_applies_preset_before_env_overrides() {
     assert!(config.search.enable_sparse_search);
     assert!(!config.search.enable_reranker);
     assert_eq!(config.tool_profile, "all");
-    assert!(config.parsed_tool_denylist().is_empty());
+    assert_eq!(config.parsed_tool_denylist().len(), 0);
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn default_result_profiles_keep_cli_standard_and_mcp_compact() {
     assert_eq!(config.hosted_auth.mode, HostedAuthMode::Off);
     assert!(!config.hosted_auth.required);
     assert_eq!(config.hosted_auth.identity_subject_claim, "sub");
-    assert!(config.hosted_auth.jwt_algorithms.is_empty());
+    assert_eq!(config.hosted_auth.jwt_algorithms.len(), 0);
 }
 
 #[test]

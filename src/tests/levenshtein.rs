@@ -52,6 +52,6 @@ fn test_levenshtein_column_matching() {
         .collect();
     matches.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     // customer_ids should be best match (only 1 char different)
-    assert!(!matches.is_empty());
+    assert_ne!(matches.len(), 0);
     assert_eq!(matches[0].0, "customer_ids");
 }

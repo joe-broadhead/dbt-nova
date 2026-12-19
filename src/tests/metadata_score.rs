@@ -792,7 +792,7 @@ async fn test_column_scope_response() {
 
     // Should have columns array
     let columns = data["columns"].as_array().unwrap();
-    assert!(!columns.is_empty());
+    assert_ne!(columns.len(), 0);
 
     // Each column should have scoring structure
     for col in columns {

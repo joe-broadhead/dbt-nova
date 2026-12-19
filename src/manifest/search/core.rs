@@ -1259,11 +1259,11 @@ mod tests {
 
         reset_bootstrap_applied_fields_for_reload(&mut config, Some(&status), false, false);
 
-        assert!(config.manifest_uri.is_empty());
-        assert!(config.storage_instance_id.is_empty());
-        assert!(config.storage_artifact_uri.is_empty());
-        assert!(config.metadata_artifact_uri.is_empty());
-        assert!(config.models_artifact_uri.is_empty());
+        assert_eq!(config.manifest_uri, "");
+        assert_eq!(config.storage_instance_id, "");
+        assert_eq!(config.storage_artifact_uri, "");
+        assert_eq!(config.metadata_artifact_uri, "");
+        assert_eq!(config.models_artifact_uri, "");
     }
 
     #[test]
@@ -1290,9 +1290,9 @@ mod tests {
 
         assert_eq!(config.manifest_uri, "dbfs:/manual/manifest.json");
         assert_eq!(config.storage_instance_id, "manual-instance");
-        assert!(config.storage_artifact_uri.is_empty());
-        assert!(config.metadata_artifact_uri.is_empty());
-        assert!(config.models_artifact_uri.is_empty());
+        assert_eq!(config.storage_artifact_uri, "");
+        assert_eq!(config.metadata_artifact_uri, "");
+        assert_eq!(config.models_artifact_uri, "");
     }
 
     #[test]

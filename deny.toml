@@ -5,8 +5,8 @@ yanked = "deny"
 unmaintained = "transitive"
 unsound = "transitive"
 ignore = [
-  { id = "RUSTSEC-2024-0436", reason = "owner=@joe-broadhead; review_by=2026-09-30; transitive via fastembed -> tokenizers -> paste. No safe upgrade; monitor tokenizers." },
-  { id = "RUSTSEC-2025-0119", reason = "owner=@joe-broadhead; review_by=2026-09-30; transitive via fastembed -> hf-hub -> indicatif -> number_prefix. No safe upgrade; monitor hf-hub/indicatif." },
+  { id = "RUSTSEC-2024-0436", reason = "owner=@joe-broadhead; review_by=2027-03-31; transitive via fastembed -> tokenizers -> paste. No safe upgrade; monitor tokenizers." },
+  { id = "RUSTSEC-2025-0119", reason = "owner=@joe-broadhead; review_by=2027-03-31; transitive via fastembed -> hf-hub -> indicatif -> number_prefix. No safe upgrade; monitor hf-hub/indicatif." },
 ]
 unused-ignored-advisory = "warn"
 

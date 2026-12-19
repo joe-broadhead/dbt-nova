@@ -99,9 +99,8 @@ pub async fn start_with_config(config: DbtNovaConfig) -> Result<()> {
 }
 
 fn build_start_config(args: &ServerStartArgs) -> DbtNovaConfig {
-    let explicit_env_http_host = std::env::var("DBT_NOVA_HTTP_HOST")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty());
+    let explicit_env_http_host =
+        std::env::var("DBT_NOVA_HTTP_HOST").is_ok_and(|value| !value.trim().is_empty());
     let explicit_env_http_port = std::env::var("DBT_NOVA_HTTP_PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok());

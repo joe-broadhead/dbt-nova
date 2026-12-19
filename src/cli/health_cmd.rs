@@ -236,7 +236,7 @@ mod tests {
             json: false,
         };
         let config = build_health_check_config(&args).expect("config");
-        assert!(config.manifest_uri.is_empty());
+        assert_eq!(config.manifest_uri, "");
         assert!(
             config
                 .manifest_path

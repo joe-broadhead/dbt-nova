@@ -179,7 +179,7 @@ async fn test_column_inventory_filters_annotated_dimension_columns() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert!(
         rows.iter()
             .all(|row| row.get("annotated").and_then(JsonValue::as_bool) == Some(true))
@@ -209,7 +209,7 @@ async fn test_search_columns_matches_example_values() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("column_name").and_then(JsonValue::as_str),
         Some("country_code")
@@ -243,7 +243,7 @@ async fn test_search_columns_matches_synonyms() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     assert_eq!(
         rows[0].get("column_name").and_then(JsonValue::as_str),
         Some("country_code")

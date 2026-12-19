@@ -96,7 +96,7 @@ async fn test_find_entity_overlap_surfaces_closest_order_entities() {
         .json();
     let rows = result_rows(&result);
 
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     let top = rows[0];
     let entity1 = top
         .get("entity1")
@@ -215,7 +215,7 @@ async fn test_modelling_consistency_report_surfaces_duplicate_indicators() {
         .get("duplicate_indicators")
         .and_then(JsonValue::as_array)
         .expect("duplicate_indicators");
-    assert!(!duplicate_indicators.is_empty());
+    assert_ne!(duplicate_indicators.len(), 0);
     assert!(duplicate_indicators.iter().any(|row| {
         row.get("indicator_name").and_then(JsonValue::as_str) == Some("average_order_value")
             && row.get("parent_count").and_then(JsonValue::as_u64) == Some(2)
@@ -224,7 +224,7 @@ async fn test_modelling_consistency_report_surfaces_duplicate_indicators() {
         .get("overlap_candidates")
         .and_then(JsonValue::as_array)
         .expect("overlap_candidates");
-    assert!(!overlap_candidates.is_empty());
+    assert_ne!(overlap_candidates.len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

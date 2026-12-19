@@ -1095,8 +1095,8 @@ mod tests {
         let loaded = execute_manifest_load(config).await.expect("load result");
 
         assert!(loaded.search.entity_count() > 0);
-        assert!(!loaded.search.manifest_hash.is_empty());
-        assert!(!loaded.search.manifest_version.is_empty());
+        assert_ne!(loaded.search.manifest_hash, "");
+        assert_ne!(loaded.search.manifest_version, "");
     }
 
     #[tokio::test]

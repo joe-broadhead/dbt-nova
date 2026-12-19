@@ -71,7 +71,6 @@ impl EmbeddingSource for Entity {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[allow(clippy::too_many_lines)]
     fn visit_nova_meta(&self, f: &mut dyn FnMut(&str)) {
         let Some(nova) = self.nova_meta.as_ref() else {
             return;

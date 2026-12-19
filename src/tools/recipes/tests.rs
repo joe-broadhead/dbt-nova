@@ -227,7 +227,7 @@ fn test_recipe_query_jinja_markers_ignores_sql_literals() {
     let markers = recipe_query_jinja_markers(
         "select '{{' as open_token, '{%' as block_token, '{#' as comment_token",
     );
-    assert!(markers.is_empty());
+    assert_eq!(markers.len(), 0);
 }
 
 #[test]
@@ -235,14 +235,14 @@ fn test_recipe_query_jinja_markers_ignores_sql_comments() {
     let markers = recipe_query_jinja_markers(
         "-- {{ in line comment }}\nselect 1 /* {% in block comment %} */",
     );
-    assert!(markers.is_empty());
+    assert_eq!(markers.len(), 0);
 }
 
 #[test]
 fn test_recipe_query_jinja_markers_ignores_backslash_escaped_quote_literals() {
     let markers =
         recipe_query_jinja_markers("select E'It\\'s {{ok}} and {% raw %} and {# note #}' as msg");
-    assert!(markers.is_empty());
+    assert_eq!(markers.len(), 0);
 }
 
 #[test]
@@ -254,12 +254,12 @@ fn test_recipe_query_jinja_markers_detects_after_standard_sql_backslash_literal(
 #[test]
 fn test_recipe_query_jinja_markers_ignores_dollar_quoted_literals() {
     let markers = recipe_query_jinja_markers("select $$ {{ok}} {% block %} {# note #} $$ as body");
-    assert!(markers.is_empty());
+    assert_eq!(markers.len(), 0);
 }
 
 #[test]
 fn test_recipe_query_jinja_markers_ignores_tagged_dollar_quoted_literals() {
     let markers =
         recipe_query_jinja_markers("select $tag$ {{ok}} {% block %} {# note #} $tag$ as body");
-    assert!(markers.is_empty());
+    assert_eq!(markers.len(), 0);
 }

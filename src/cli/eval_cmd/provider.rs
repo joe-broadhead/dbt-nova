@@ -563,13 +563,11 @@ fn is_nova_mcp_server_alias(alias: Option<&str>) -> bool {
     DEFAULT_NOVA_MCP_SERVER_ALIASES
         .iter()
         .any(|default_alias| normalize_mcp_server_alias(default_alias) == normalized)
-        || std::env::var(PROVIDER_MCP_SERVER_ALIASES_ENV)
-            .ok()
-            .is_some_and(|configured| {
-                configured
-                    .split([',', ';', ' '])
-                    .any(|entry| normalize_mcp_server_alias(entry) == normalized)
-            })
+        || std::env::var(PROVIDER_MCP_SERVER_ALIASES_ENV).is_ok_and(|configured| {
+            configured
+                .split([',', ';', ' '])
+                .any(|entry| normalize_mcp_server_alias(entry) == normalized)
+        })
 }
 
 fn normalize_mcp_server_alias(alias: &str) -> String {
@@ -1151,7 +1149,7 @@ mod tests {
         let stdout = r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"other-server","tool":"search","arguments":{"query":"gmv"},"result":{"content":[{"type":"text","text":"{\"data\":[{\"unique_id\":\"model.pkg.orders\"}]}"}]},"error":null,"status":"completed"}}"#;
         let trace = read_provider_tool_trace(stdout);
         assert_eq!(trace.errors, Vec::<String>::new());
-        assert!(trace.rows.is_empty());
+        assert_eq!(trace.rows.len(), 0);
     }
 
     #[test]
