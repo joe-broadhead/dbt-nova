@@ -1,3 +1,5 @@
 # path	owner	review_by	reason
 .github/workflows/nova-build-assets.yml	dbt-nova maintainers	2027-03-31	Reusable asset workflow is operational glue; split only with workflow contract tests.
 src/warehouse/snowflake.rs	dbt-nova maintainers	2027-03-31	Warehouse provider still owns SQL API orchestration; split narrowly without regressing existing auth modes.
+src/server/mcp.rs	dbt-nova maintainers	2027-03-31	MCP tool registry requires one #[tool_handler] impl; 54 tools plus scope dispatch. Split only with macro-aware extraction.
+src/cli/tool.rs	dbt-nova maintainers	2027-03-31	CLI tool registry mirrors the MCP catalog; dispatch table and selector plumbing are co-located. Split only with parity tests.

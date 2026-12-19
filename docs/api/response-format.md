@@ -24,6 +24,35 @@ clients should ignore unknown fields, and Nova should document any removal or
 rename as a breaking change. `_nova_result_meta` remains transport and response
 budget metadata; API contract data is not nested under it.
 
+## Manifest Identity
+
+Manifest-backed MCP data-tool success responses, CLI `tool call` envelopes for
+manifest-backed tools, and CLI `health check` envelopes include an additive
+top-level `manifest` object when the response resolved a manifest scope:
+
+```json
+{
+  "manifest": {
+    "manifest_id": "analytics_dev",
+    "surface": "local",
+    "storage_instance_id": "analytics-dev"
+  }
+}
+```
+
+`manifest_id` is the resolved scope, `surface` is the scope-grant surface that
+served the call, and `storage_instance_id` is the storage instance backing the
+scope. Scope-resolution errors carry the requested id and the available ids in
+`details` instead of a resolved `manifest` block.
+
+Process-level tools are not backed by a manifest scope and omit the top-level
+`manifest` block. This includes `list_manifests`, eval/trace validation and
+report helpers, configuration inspection/validation, and storage-admin tools.
+`health` includes `manifest` only while a loaded manifest handle is active and
+omits it when no manifest is resident (for example a failed or never-loaded
+scope). `list_manifests` reports scope identities in its `data.scopes` entries
+instead of a top-level `manifest` block.
+
 ## Success Response
 
 ```json
@@ -31,6 +60,11 @@ budget metadata; API contract data is not nested under it.
   "api": {
     "envelope": "nova.response.v1",
     "nova_version": "0.0.6"
+  },
+  "manifest": {
+    "manifest_id": "default",
+    "surface": "local",
+    "storage_instance_id": "manifest-abc123"
   },
   "success": true,
   "count": 5,

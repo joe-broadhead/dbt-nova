@@ -10,6 +10,25 @@ use tokio::time::{sleep, timeout};
 
 use dbt_nova::tools::catalog::{MCP_TOOL_COUNT, MCP_TOOL_NAMES};
 
+const PROCESS_LEVEL_TOOLS: &[&str] = &[
+    "validate_nova_meta",
+    "validate_eval_suite",
+    "get_eval_gate",
+    "get_eval_history",
+    "compare_eval_runs",
+    "init_eval_suite",
+    "run_agent_eval",
+    "inspect_tool_trace",
+    "summarize_tool_trace",
+    "redact_tool_trace",
+    "list_manifests",
+    "show_config",
+    "validate_config",
+    "inspect_storage",
+    "prune_storage",
+    "cleanup_storage",
+];
+
 const MCP_SMOKE_ENV_REMOVE: &[&str] = &[
     "DBT_NOVA_MANIFEST_URI",
     "DBT_NOVA_BOOTSTRAP_URI",
@@ -374,6 +393,7 @@ fn success_tool_cases(workspace: &Path) -> Vec<(&'static str, Value)> {
         ("replay_tool_trace", json!({"path":trace_path})),
         ("show_metadata", json!({})),
         ("health", json!({})),
+        ("list_manifests", json!({})),
         ("show_config", json!({"defaults":false})),
         ("validate_config", json!({})),
         ("inspect_storage", json!({})),
@@ -699,6 +719,29 @@ async fn mcp_stdio_no_warm_catalog_smoke_calls_every_tool_after_readiness() {
             Some(&json!(true)),
             "{name} should succeed: {payload}"
         );
+        if PROCESS_LEVEL_TOOLS.contains(&name) {
+            assert!(
+                payload.get("manifest").is_none(),
+                "{name} is process-level and must omit manifest identity: {payload}"
+            );
+        } else {
+            assert_eq!(
+                payload["manifest"]["manifest_id"],
+                json!("default"),
+                "{name} should identify its manifest: {payload}"
+            );
+            assert_eq!(
+                payload["manifest"]["surface"],
+                json!("local"),
+                "{name} should identify its surface: {payload}"
+            );
+            assert!(
+                payload["manifest"]["storage_instance_id"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{name} should identify its storage instance: {payload}"
+            );
+        }
         called.push(name);
     }
 

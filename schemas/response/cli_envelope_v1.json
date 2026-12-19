@@ -20,6 +20,25 @@
         }
       }
     },
+    "manifest": {
+      "type": "object",
+      "required": ["manifest_id", "surface", "storage_instance_id"],
+      "additionalProperties": false,
+      "properties": {
+        "manifest_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "surface": {
+          "type": "string",
+          "minLength": 1
+        },
+        "storage_instance_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
     "command": {
       "type": "string",
       "minLength": 1

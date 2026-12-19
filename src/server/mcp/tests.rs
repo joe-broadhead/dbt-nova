@@ -8,6 +8,29 @@ use super::*;
 use crate::tests::common::fixture_manifest_path_string;
 use crate::tools::catalog::MCP_TOOL_NAMES;
 
+#[test]
+fn runtime_clone_shares_process_state() {
+    let runtime = DbtNovaRuntime::new();
+    let clone = runtime.clone();
+    assert!(Arc::ptr_eq(&runtime.metrics, &clone.metrics));
+    assert!(Arc::ptr_eq(&runtime.rate_limiter, &clone.rate_limiter));
+    assert!(Arc::ptr_eq(
+        &runtime.search_concurrency,
+        &clone.search_concurrency
+    ));
+    assert!(Arc::ptr_eq(
+        &runtime.sql_concurrency,
+        &clone.sql_concurrency
+    ));
+}
+
+fn scoped<T>(params: T) -> Parameters<Scoped<T>> {
+    Parameters(Scoped {
+        manifest_id: None,
+        params,
+    })
+}
+
 fn test_config(storage_root: &Path) -> crate::config::DbtNovaConfig {
     let mut config = crate::config::DbtNovaConfig {
         manifest_path: fixture_manifest_path_string(),
@@ -747,6 +770,30 @@ fn mcp_tool_catalog_matches_registered_router_names() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_manifest_id_rejects_unknown_scope() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let server = spawn_ready_server(temp_dir.path()).await;
+
+    let response = server
+        .search(Parameters(Scoped {
+            manifest_id: Some("missing".to_string()),
+            params: SearchParams {
+                query: "orders".to_string(),
+                ..Default::default()
+            },
+        }))
+        .await;
+    let error = response.expect_err("unknown manifest scope must fail");
+    assert!(
+        error.contains("not allowed on surface")
+            || error.contains("manifest_not_allowed_for_surface")
+            || error.contains("not configured")
+            || error.contains("manifest_not_found"),
+        "unexpected scope error: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_reports_ready_status_and_metrics_payload() {
     let temp_dir = TempDir::new().expect("temp dir");
     let server = spawn_ready_server(temp_dir.path()).await;
@@ -845,10 +892,14 @@ async fn search_and_list_tags_record_metrics() {
         persona: Some("analyst".to_string()),
         ..SearchParams::default()
     };
-    let search_response = tool_response_json(server.search(Parameters(search_params)).await);
+    let search_response = tool_response_json(server.search(scoped(search_params)).await);
     assert_eq!(search_response["success"], serde_json::json!(true));
 
-    let list_tags_response = tool_response_json(server.list_tags().await);
+    let list_tags_response = tool_response_json(
+        server
+            .list_tags(Parameters(ManifestSelectorParams::default()))
+            .await,
+    );
     assert_eq!(list_tags_response["success"], serde_json::json!(true));
 
     let health_payload = tool_response_json(server.health().await);
@@ -880,7 +931,7 @@ async fn metadata_score_project_scope_applies_mcp_pagination_defaults() {
 
     let response = tool_response_json(
         server
-            .get_metadata_score(Parameters(GetMetadataScoreParams {
+            .get_metadata_score(scoped(GetMetadataScoreParams {
                 scope: Some("project".to_string()),
                 include_breakdown: false,
                 include_recommendations: false,
@@ -914,7 +965,7 @@ async fn agent_readiness_returns_report_contract() {
 
     let response = tool_response_json(
         server
-            .get_agent_readiness(Parameters(GetAgentReadinessParams {
+            .get_agent_readiness(scoped(GetAgentReadinessParams {
                 personas_json: Some(r#"["engineer"]"#.to_string()),
                 eval_gate_json: Some(
                     r#"{"allowed":true,"blocked":false,"message":"gate passed"}"#.to_string(),
@@ -955,7 +1006,7 @@ async fn metadata_audit_returns_gate_data() {
 
     let response = tool_response_json(
         server
-            .get_metadata_audit(Parameters(GetMetadataAuditParams {
+            .get_metadata_audit(scoped(GetMetadataAuditParams {
                 resource_types_json: Some(r#"["model"]"#.to_string()),
                 personas_json: Some(r#"["engineer"]"#.to_string()),
                 thresholds_json: Some(
@@ -1159,7 +1210,7 @@ async fn warm_manifest_rejects_without_mcp_opt_in() {
 
     let response = tool_response_json(
         server
-            .warm_manifest(Parameters(WarmManifestParams {
+            .warm_manifest(scoped(WarmManifestParams {
                 vector: true,
                 ..WarmManifestParams::default()
             }))
@@ -1195,7 +1246,7 @@ async fn reload_manifest_rejects_source_changes_without_mcp_opt_in() {
 
     let response = tool_response_json(
         server
-            .reload_manifest(Parameters(ReloadManifestParams {
+            .reload_manifest(scoped(ReloadManifestParams {
                 manifest_path: Some(fixture_manifest_path_string()),
                 ..ReloadManifestParams::default()
             }))
@@ -1281,7 +1332,11 @@ async fn sql_concurrency_rejects_when_limit_is_saturated() {
         .await
         .expect("fixture manifest should load");
     let server = DbtNovaServer::new(handle);
-    let searcher = server.searcher.get().await.expect("searcher ready");
+    let searcher = server
+        .scopes
+        .acquire_for_surface(&server.surface, None)
+        .await
+        .expect("searcher ready");
 
     let first_permit = server
         .acquire_sql_permit(searcher.config(), Some(Duration::from_millis(5)))
@@ -1312,7 +1367,11 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
         .await
         .expect("fixture manifest should load");
     let server = DbtNovaServer::new(handle);
-    let searcher = server.searcher.get().await.expect("searcher ready");
+    let searcher = server
+        .scopes
+        .acquire_for_surface(&server.surface, None)
+        .await
+        .expect("searcher ready");
 
     let first_permit = server
         .acquire_search_permit(searcher.config(), Some(Duration::from_millis(5)))
@@ -1322,7 +1381,7 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
 
     let response = tool_response_json(
         server
-            .indicator_inventory(Parameters(IndicatorInventoryParams::default()))
+            .indicator_inventory(scoped(IndicatorInventoryParams::default()))
             .await,
     );
     assert_eq!(response["success"], serde_json::json!(false));
@@ -1334,4 +1393,160 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
     );
 
     drop(first_permit);
+}
+
+#[test]
+fn manifest_selector_schema_matches_supported_tool_catalog() {
+    let router = DbtNovaServer::tool_router();
+    for (name, route) in &router.map {
+        let schema_has_selector = route
+            .attr
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.as_object())
+            .is_some_and(|properties| properties.contains_key("manifest_id"));
+        assert_eq!(
+            schema_has_selector,
+            crate::params::tool_supports_manifest_selection(name.as_ref()),
+            "manifest selector schema mismatch for tool '{name}'"
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_tools_succeed_and_restricted_views_redact_when_default_scope_fails() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let missing_manifest = temp_dir.path().join("secret-parent/missing-manifest.json");
+    let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+    std::fs::write(
+        &deploy_path,
+        format!(
+            "schema: nova.deploy/v1\ndefault_scope: default\nscopes:\n  - manifest_id: default\n    manifest:\n      path: {}\n    storage:\n      instance_id: failed-default\n      dir: {}\n",
+            missing_manifest.display(),
+            temp_dir.path().join("default-storage").display()
+        ),
+    )
+    .expect("write deploy file");
+    let base = crate::config::DbtNovaConfig {
+        deploy_file: deploy_path.display().to_string(),
+        manifest_path: String::new(),
+        search: crate::config::SearchConfig {
+            enable_vector_search: false,
+            enable_sparse_search: false,
+            enable_reranker: false,
+            ..crate::config::SearchConfig::default()
+        },
+        ..crate::config::DbtNovaConfig::default()
+    };
+    let plan = crate::deploy::DeployPlan::load(&deploy_path, &base, None).expect("plan");
+    let scopes = Arc::new(ScopeManager::from_plan(plan));
+    let surface = Arc::new(crate::deploy::SurfacePolicy {
+        name: "hosted".to_string(),
+        scopes: crate::deploy::SurfaceScopes::Ids(vec!["default".to_string()]),
+        default_manifest_id: "default".to_string(),
+        tool_profile: None,
+    });
+    let handle = scopes
+        .preload_for_surface(&surface, None)
+        .await
+        .expect("preload starts");
+    assert!(
+        handle.wait_ready().await.is_err(),
+        "missing manifest must fail"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let exposed_tools = MCP_TOOL_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let server =
+        DbtNovaServer::new_with_scopes(Arc::clone(&scopes), Arc::clone(&surface), &exposed_tools);
+
+    let show_config = tool_response_json(
+        server
+            .show_config(Parameters(ConfigShowParams::default()))
+            .await,
+    );
+    assert_eq!(show_config["success"], serde_json::json!(true));
+    assert!(show_config.get("manifest").is_none());
+
+    let validate_config = tool_response_json(
+        server
+            .validate_config(Parameters(ConfigValidateParams::default()))
+            .await,
+    );
+    assert_eq!(validate_config["success"], serde_json::json!(true));
+    assert!(validate_config.get("manifest").is_none());
+
+    let root = std::env::current_dir()
+        .expect("cwd")
+        .canonicalize()
+        .expect("canonical cwd");
+    let project_dir = TempDir::new_in(&root).expect("temp project");
+    let project_relative = project_dir
+        .path()
+        .strip_prefix(&root)
+        .expect("relative temp project")
+        .display()
+        .to_string();
+    let models_dir = project_dir.path().join("models");
+    std::fs::create_dir_all(&models_dir).expect("models dir");
+    std::fs::write(
+        models_dir.join("orders.yml"),
+        r"
+version: 2
+models:
+  - name: fct_orders
+    meta:
+      nova:
+        canonical: true
+",
+    )
+    .expect("fixture");
+    let validate_nova_meta = tool_response_json(
+        server
+            .validate_nova_meta(Parameters(ValidateNovaMetaParams {
+                project_dir: Some(project_relative),
+                paths: vec!["models/orders.yml".to_string()],
+                ..ValidateNovaMetaParams::default()
+            }))
+            .await,
+    );
+    assert_eq!(validate_nova_meta["success"], serde_json::json!(true));
+    assert!(validate_nova_meta.get("manifest").is_none());
+
+    let inspect_storage = tool_response_json(
+        server
+            .inspect_storage(Parameters(StorageInspectParams::default()))
+            .await,
+    );
+    assert_eq!(inspect_storage["success"], serde_json::json!(true));
+    assert!(inspect_storage.get("manifest").is_none());
+
+    let list_manifests = tool_response_json(server.list_manifests().await);
+    assert_eq!(list_manifests["success"], serde_json::json!(true));
+    assert!(list_manifests.get("manifest").is_none());
+    let scopes_payload = list_manifests["data"]["scopes"]
+        .as_array()
+        .expect("scopes array");
+    assert_eq!(scopes_payload.len(), 1);
+    let view = &scopes_payload[0];
+    assert_eq!(view["status"], serde_json::json!("failed"));
+    assert_eq!(view["source_hint"], serde_json::json!("file"));
+    assert!(view["last_error"].is_string());
+    let serialized = serde_json::to_string(&list_manifests).expect("serialize");
+    assert!(
+        !serialized.contains("secret-parent")
+            && !serialized.contains("missing-manifest.json")
+            && !serialized.contains(&temp_dir.path().display().to_string()),
+        "restricted list_manifests leaked manifest path: {serialized}"
+    );
+
+    let health = tool_response_json(server.health().await);
+    assert_eq!(health["data"]["status"], serde_json::json!("failed"));
+    assert!(
+        health.get("manifest").is_none(),
+        "health without an active manifest handle must omit identity: {health}"
+    );
 }
