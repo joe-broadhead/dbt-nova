@@ -1157,7 +1157,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let deploy_file = deploy_fixture(
             &temp,
-            r#"  - manifest_id: dev
+            r"  - manifest_id: dev
     manifest:
       path: __MANIFEST__
     storage:
@@ -1171,7 +1171,7 @@ mod tests {
       dir: __TEMP__/prod-storage
     sql:
       provider: oracle
-"#,
+",
         );
         let config = DbtNovaConfig {
             deploy_file,
@@ -1212,7 +1212,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let deploy_file = deploy_fixture(
             &temp,
-            r#"  - manifest_id: dev
+            r"  - manifest_id: dev
     manifest:
       path: __MANIFEST__
     storage:
@@ -1224,7 +1224,7 @@ mod tests {
     storage:
       instance_id: cfg-prod
       dir: __TEMP__/prod-storage
-"#,
+",
         );
         let explicit_path = DbtNovaConfig {
             deploy_file: deploy_file.clone(),

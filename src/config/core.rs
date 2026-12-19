@@ -940,6 +940,38 @@ impl DbtNovaConfig {
             );
         }
 
+        self.validate_artifact_config()?;
+
+        if self.server_transport == ServerTransport::StreamableHttp {
+            if self.http_host.trim().is_empty() {
+                return Err(DbtNovaError::InvalidParams(
+                    "streamable HTTP transport requires a non-empty http_host".to_string(),
+                ));
+            }
+            let http_path = self.http_path.trim();
+            if !http_path_is_literal_mount(http_path) {
+                return Err(DbtNovaError::InvalidParams(
+                    "streamable HTTP transport requires http_path to start with '/' and contain only literal path segments".to_string(),
+                ));
+            }
+            if http_path_conflicts_with_probe_route(http_path) {
+                return Err(DbtNovaError::InvalidParams(
+                    "streamable HTTP transport reserves /healthz, /readyz, and /metrics for probe and metrics endpoints; choose a different http_path".to_string(),
+                ));
+            }
+            if self.http_transport_binds_non_loopback() && !self.http_expect_auth_proxy {
+                return Err(DbtNovaError::InvalidParams(
+                    "streamable HTTP transport has no built-in authentication and is configured to listen on a non-loopback host. Bind to 127.0.0.1/::1 for local-only use, or set DBT_NOVA_HTTP_EXPECT_AUTH_PROXY=true only when an authenticating reverse proxy is enforcing access in front of dbt-nova; published container images do not set this acknowledgement by default.".to_string(),
+                ));
+            }
+        }
+
+        self.validate_tool_filters()?;
+
+        Ok(())
+    }
+
+    fn validate_artifact_config(&self) -> Result<()> {
         if self.remote_artifact_mode_enabled() {
             let has_storage = !self.storage_artifact_uri.trim().is_empty();
             let has_metadata = !self.metadata_artifact_uri.trim().is_empty();
@@ -985,33 +1017,6 @@ impl DbtNovaConfig {
                     .to_string(),
             ));
         }
-
-        if self.server_transport == ServerTransport::StreamableHttp {
-            if self.http_host.trim().is_empty() {
-                return Err(DbtNovaError::InvalidParams(
-                    "streamable HTTP transport requires a non-empty http_host".to_string(),
-                ));
-            }
-            let http_path = self.http_path.trim();
-            if !http_path_is_literal_mount(http_path) {
-                return Err(DbtNovaError::InvalidParams(
-                    "streamable HTTP transport requires http_path to start with '/' and contain only literal path segments".to_string(),
-                ));
-            }
-            if http_path_conflicts_with_probe_route(http_path) {
-                return Err(DbtNovaError::InvalidParams(
-                    "streamable HTTP transport reserves /healthz, /readyz, and /metrics for probe and metrics endpoints; choose a different http_path".to_string(),
-                ));
-            }
-            if self.http_transport_binds_non_loopback() && !self.http_expect_auth_proxy {
-                return Err(DbtNovaError::InvalidParams(
-                    "streamable HTTP transport has no built-in authentication and is configured to listen on a non-loopback host. Bind to 127.0.0.1/::1 for local-only use, or set DBT_NOVA_HTTP_EXPECT_AUTH_PROXY=true only when an authenticating reverse proxy is enforcing access in front of dbt-nova; published container images do not set this acknowledgement by default.".to_string(),
-                ));
-            }
-        }
-
-        self.validate_tool_filters()?;
-
         Ok(())
     }
 
