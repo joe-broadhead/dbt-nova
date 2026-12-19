@@ -1280,10 +1280,11 @@ Notes:
 - The read-only statement policy is layered and runs before provider configuration:
   one `SELECT`/`EXPLAIN` statement is accepted; DML/DDL, multi-statement
   requests, `SELECT INTO`, `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`, locking reads
-  (`FOR UPDATE`/`FOR SHARE`), DuckDB file scans, Databricks `READ_FILES`,
-  BigQuery `EXTERNAL_QUERY`, Snowflake `SYSTEM$*` functions, and PostgreSQL
-  file/dblink functions (`pg_read_file`, `pg_ls_dir`, `dblink`, `lo_import`,
-  etc.) are rejected before the warehouse is called. Unknown UDFs are not blocked by name;
+  (`FOR UPDATE`/`FOR SHARE`), DuckDB file/query scans, Databricks
+  `READ_FILES`/network/secret functions, BigQuery `EXTERNAL_QUERY`, Snowflake
+  `SYSTEM$*`/stage functions, and PostgreSQL file/dblink functions
+  (`pg_read_file`, `pg_ls_dir`, `dblink`, `lo_import`, etc.) are rejected
+  before the warehouse is called. Unknown UDFs are not blocked by name;
   provider ACLs remain authoritative.
 - Provider configuration failures name the selected/default provider, mention
   `DBT_NOVA_SQL_PROVIDER`/`sql_provider`, and list available providers so
