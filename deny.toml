@@ -7,6 +7,12 @@ unsound = "transitive"
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "owner=@joe-broadhead; review_by=2027-03-31; transitive via fastembed -> tokenizers -> paste. No safe upgrade; monitor tokenizers." },
   { id = "RUSTSEC-2025-0119", reason = "owner=@joe-broadhead; review_by=2027-03-31; transitive via fastembed -> hf-hub -> indicatif -> number_prefix. No safe upgrade; monitor hf-hub/indicatif." },
+  { id = "RUSTSEC-2024-0449", reason = "owner=@joe-broadhead; review_by=2027-03-31; unsafe-libyaml is unmaintained; transitive via the deprecated serde_yaml 0.9. Replace serde_yaml before this date." },
+  { id = "RUSTSEC-2026-0543", reason = "owner=@joe-broadhead; review_by=2027-03-31; chrono is unmaintained; transitive via arrow -> duckdb. No safe upgrade until Arrow/DuckDB move off chrono." },
+  { id = "RUSTSEC-2026-0441", reason = "owner=@joe-broadhead; review_by=2027-03-31; pin-utils is unmaintained; transitive via aws-smithy-http. Monitor the AWS SDK." },
+  { id = "RUSTSEC-2026-0462", reason = "owner=@joe-broadhead; review_by=2027-01-31; rmcp 1.x buffers unbounded Streamable HTTP client responses. Fix requires rmcp >= 3.9; tracked as a major upgrade." },
+  { id = "RUSTSEC-2026-0253", reason = "owner=@joe-broadhead; review_by=2027-01-31; lru 0.16 panic-safety use-after-free; pinned by aws-sdk-s3 and tantivy. Fix requires lru >= 0.18 via parent upgrades." },
+  { id = "RUSTSEC-2026-0387", reason = "owner=@joe-broadhead; review_by=2027-01-31; crypto-bigint 0.5 timing variability; pinned by aws-sigv4. Fix requires crypto-bigint >= 0.7 via the AWS SDK." },
 ]
 unused-ignored-advisory = "warn"
 
