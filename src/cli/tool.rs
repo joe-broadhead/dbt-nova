@@ -295,7 +295,7 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     }
     let mut params = resolve_params_value(args)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
-    let explicit_manifest_id = extract_manifest_id(&mut params)
+    let explicit_manifest_id = extract_manifest_id(tool_entry.name, &mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
     let config = build_manifest_load_config_with_scope(
@@ -335,12 +335,14 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
     );
 
     if args.json {
-        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
+        let identity = (crate::params::tool_supports_manifest_selection(&args.tool_name)
+            || args.tool_name == "health")
+            .then(|| ManifestIdentity::from_config(load_result.search.config(), "local"));
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
-            Some(identity),
+            identity,
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -360,7 +362,7 @@ pub async fn run_call_command(args: &ToolCallArgs) -> DispatchResult {
 async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) -> DispatchResult {
     let mut params = resolve_params_value(args)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
-    let explicit_manifest_id = extract_manifest_id(&mut params)
+    let explicit_manifest_id = extract_manifest_id("reload_manifest", &mut params)
         .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
     let trace_params = params.clone();
     let reload_params: ReloadManifestParams = decode_tool_params("reload_manifest", params)
@@ -401,12 +403,14 @@ async fn run_reload_manifest_tool_call(args: &ToolCallArgs, started: Instant) ->
     );
 
     if args.json {
-        let identity = ManifestIdentity::from_config(load_result.search.config(), "local");
+        let identity = (crate::params::tool_supports_manifest_selection(&args.tool_name)
+            || args.tool_name == "health")
+            .then(|| ManifestIdentity::from_config(load_result.search.config(), "local"));
         let envelope = tool_call_success_envelope(
             format!("tool call {}", args.tool_name),
             result,
             started.elapsed().as_millis(),
-            Some(identity),
+            identity,
         );
         let out = serde_json::to_string_pretty(&envelope).map_err(|error| DispatchError {
             error: DbtNovaError::ServerError(error.to_string()),
@@ -541,12 +545,27 @@ fn manifest_load_args_from_tool_args(args: &ToolCallArgs) -> ManifestLoadArgs {
     }
 }
 
-fn extract_manifest_id(params: &mut JsonValue) -> Result<Option<String>> {
+fn extract_manifest_id(tool_name: &str, params: &mut JsonValue) -> Result<Option<String>> {
     let Some(object) = params.as_object_mut() else {
         return Ok(None);
     };
+    if !crate::params::tool_supports_manifest_selection(tool_name) {
+        if object.contains_key("manifest_id") {
+            return Err(DbtNovaError::InvalidParams(format!(
+                "unknown parameter 'manifest_id' for '{tool_name}'; tool does not support a manifest_id scope selector"
+            )));
+        }
+        return Ok(None);
+    }
     match object.remove("manifest_id") {
-        Some(JsonValue::String(value)) => Ok(Some(value)),
+        Some(JsonValue::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
         Some(JsonValue::Null) | None => Ok(None),
         Some(_) => Err(DbtNovaError::InvalidParams(
             "manifest_id must be a string".to_string(),
@@ -1078,35 +1097,46 @@ fn dispatch_health(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'
 fn dispatch_list_manifests(searcher: &ManifestSearch, params: JsonValue) -> ToolFuture<'_> {
     Box::pin(async move {
         decode_empty_params("list_manifests", params)?;
-        let config = searcher.config();
-        let source = if config.manifest_uri.trim().is_empty() {
-            config.manifest_path.as_str()
-        } else {
-            config.manifest_uri.as_str()
-        };
-        let payload = serde_json::json!({
-            "surface": "local",
-            "deployment_contract": !config.deploy_file.trim().is_empty(),
-            "default_manifest_id": &config.manifest_id,
-            "process_default_manifest_id": &config.manifest_id,
-            "scope_stats": {
-                "resident_count": 1,
-                "max_resident": config.scope_max_resident,
-                "idle_ttl_secs": config.scope_idle_ttl_secs,
-            },
-            "scopes": [{
-                "manifest_id": &config.manifest_id,
-                "status": "resident",
-                "resident": true,
-                "storage_instance_id": &config.storage_instance_id,
-                "sql_provider": &config.sql_provider,
-                "source_kind": if config.manifest_uri.trim().is_empty() { "file" } else { "uri" },
-                "source_hint": crate::utils::sanitize_uri(source),
-            }],
-        });
+        let payload = cli_list_manifests_payload(searcher.config())?;
         serde_json::to_value(SuccessResponse::new(payload, 1))
             .map_err(|error| DbtNovaError::ServerError(error.to_string()))
     })
+}
+
+fn cli_list_manifests_payload(config: &crate::config::DbtNovaConfig) -> Result<JsonValue> {
+    if let Some(plan) = crate::deploy::load_deploy_plan_for_runtime_config(config)? {
+        let scopes = crate::scope::configured_scope_views(&plan, &config.manifest_id);
+        let stats = crate::scope::ScopeStats {
+            resident_count: scopes.iter().filter(|view| view.resident).count(),
+            loading_count: 0,
+            max_resident: plan.scope_max_resident,
+            idle_ttl_secs: plan.scope_idle_ttl_secs,
+        };
+        return Ok(crate::scope::list_manifests_payload(
+            "local",
+            true,
+            &config.manifest_id,
+            Some(&config.manifest_id),
+            &stats,
+            &scopes,
+        ));
+    }
+
+    let view = crate::scope::ScopeView::legacy_from_config(config, "resident", None);
+    let stats = crate::scope::ScopeStats {
+        resident_count: 1,
+        loading_count: 0,
+        max_resident: config.scope_max_resident,
+        idle_ttl_secs: config.scope_idle_ttl_secs,
+    };
+    Ok(crate::scope::list_manifests_payload(
+        "local",
+        false,
+        &config.manifest_id,
+        Some(&config.manifest_id),
+        &stats,
+        &[view],
+    ))
 }
 
 fn dispatch_reload_manifest(_searcher: &ManifestSearch, _params: JsonValue) -> ToolFuture<'_> {
@@ -1164,9 +1194,9 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        build_reload_args_from_tool_call, decode_tool_params, dispatch_tool,
-        resolve_params_value_with_stdin, run_call_command, run_search_with_timeout,
-        tool_call_success_envelope, tool_registry_names,
+        build_reload_args_from_tool_call, cli_list_manifests_payload, decode_tool_params,
+        dispatch_tool, extract_manifest_id, resolve_params_value_with_stdin, run_call_command,
+        run_search_with_timeout, tool_call_success_envelope, tool_registry_names,
     };
     use crate::cli::args::{ManifestLoadArgs, ToolCallArgs};
     use crate::cli::manifest::{build_manifest_load_config, execute_manifest_load};
@@ -1424,6 +1454,181 @@ mod tests {
             result["data"]["scopes"][0]["status"],
             serde_json::json!("resident")
         );
+        assert_eq!(result["data"]["surface"], serde_json::json!("local"));
+        assert_eq!(
+            result["data"]["scope_stats"]["loading_count"],
+            serde_json::json!(0)
+        );
+        let scope = &result["data"]["scopes"][0];
+        assert_eq!(scope["source_kind"], serde_json::json!("file"));
+        assert!(
+            scope["storage_instance_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert_eq!(scope["sql_provider"], serde_json::json!("databricks"));
+        assert_eq!(scope["read_only_posture"], serde_json::json!("declared"));
+        assert_eq!(scope["last_used_age_ms"], serde_json::json!(0));
+        assert!(scope.get("last_error").is_none());
+    }
+
+    #[test]
+    fn cli_list_manifests_payload_reports_deploy_plan_views() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let deploy_path = temp.path().join("nova.deploy.yaml");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {}\n    storage:\n      instance_id: list-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      uri: s3://analytics-prod/manifest.json\n    storage:\n      instance_id: list-prod\n      dir: {}\n",
+                manifest.display(),
+                temp.path().join("dev-storage").display(),
+                temp.path().join("prod-storage").display()
+            ),
+        )
+        .expect("write deploy file");
+        let base = crate::config::DbtNovaConfig {
+            deploy_file: deploy_path.display().to_string(),
+            manifest_path: String::new(),
+            search: crate::config::SearchConfig {
+                enable_vector_search: false,
+                enable_sparse_search: false,
+                enable_reranker: false,
+                ..crate::config::SearchConfig::default()
+            },
+            ..crate::config::DbtNovaConfig::default()
+        };
+        let active = crate::deploy::resolve_deploy_config(base).expect("active scope");
+        let payload = cli_list_manifests_payload(&active).expect("payload");
+
+        assert_eq!(payload["surface"], serde_json::json!("local"));
+        assert_eq!(payload["deployment_contract"], serde_json::json!(true));
+        assert_eq!(payload["default_manifest_id"], serde_json::json!("dev"));
+        assert_eq!(
+            payload["process_default_manifest_id"],
+            serde_json::json!("dev")
+        );
+        assert_eq!(
+            payload["scope_stats"]["resident_count"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            payload["scope_stats"]["loading_count"],
+            serde_json::json!(0)
+        );
+        let scopes = payload["scopes"].as_array().expect("scopes");
+        assert_eq!(scopes.len(), 2);
+        let dev = scopes
+            .iter()
+            .find(|scope| scope["manifest_id"] == serde_json::json!("dev"))
+            .expect("dev scope");
+        assert_eq!(dev["status"], serde_json::json!("resident"));
+        assert_eq!(dev["resident"], serde_json::json!(true));
+        assert_eq!(dev["source_kind"], serde_json::json!("file"));
+        assert_eq!(dev["storage_instance_id"], serde_json::json!("list-dev"));
+        assert_eq!(dev["sql_provider"], serde_json::json!("databricks"));
+        assert_eq!(dev["read_only_posture"], serde_json::json!("declared"));
+        assert_eq!(dev["last_used_age_ms"], serde_json::json!(0));
+        let prod = scopes
+            .iter()
+            .find(|scope| scope["manifest_id"] == serde_json::json!("prod"))
+            .expect("prod scope");
+        assert_eq!(prod["status"], serde_json::json!("configured"));
+        assert_eq!(prod["resident"], serde_json::json!(false));
+        assert_eq!(prod["source_kind"], serde_json::json!("s3"));
+        assert_eq!(
+            prod["source_hint"],
+            serde_json::json!("s3://analytics-prod/manifest.json")
+        );
+        assert_eq!(prod["storage_instance_id"], serde_json::json!("list-prod"));
+        assert!(
+            payload["scope_stats"]["max_resident"]
+                .as_u64()
+                .is_some_and(|value| value >= 1)
+        );
+    }
+
+    #[test]
+    fn extract_manifest_id_handles_blank_and_unsupported_tools() {
+        let mut params = serde_json::json!({"query": "orders", "manifest_id": "  "});
+        assert_eq!(
+            extract_manifest_id("search", &mut params).expect("blank supported"),
+            None
+        );
+        assert!(params.get("manifest_id").is_none());
+
+        let mut params = serde_json::json!({"query": "orders", "manifest_id": " prod "});
+        assert_eq!(
+            extract_manifest_id("search", &mut params).expect("trimmed supported"),
+            Some("prod".to_string())
+        );
+
+        let mut params = serde_json::json!({"manifest_id": "prod"});
+        let error = extract_manifest_id("list_manifests", &mut params)
+            .expect_err("unsupported tool selector must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown parameter 'manifest_id'")
+        );
+        assert!(error.to_string().contains("does not support"));
+        assert_eq!(
+            params["manifest_id"],
+            serde_json::json!("prod"),
+            "unsupported selector must not be silently stripped"
+        );
+
+        let mut params = serde_json::json!({"manifest_id": "prod"});
+        assert_eq!(
+            extract_manifest_id("show_metadata", &mut params).expect("selector tool"),
+            Some("prod".to_string())
+        );
+
+        let mut params = serde_json::json!({"manifest_id": 42});
+        let error = extract_manifest_id("search", &mut params).expect_err("non-string selector");
+        assert!(error.to_string().contains("manifest_id must be a string"));
+    }
+
+    #[tokio::test]
+    async fn run_call_command_rejects_selector_on_unsupported_tool_before_manifest_load() {
+        let args = ToolCallArgs {
+            tool_name: "list_manifests".to_string(),
+            params_json: Some(r#"{"manifest_id":"prod"}"#.to_string()),
+            manifest_path: Some("tests/fixtures/missing-manifest.json".to_string()),
+            ..ToolCallArgs::default()
+        };
+        let error = run_call_command(&args)
+            .await
+            .expect_err("unsupported selector must fail");
+        assert!(
+            error
+                .error
+                .to_string()
+                .contains("unknown parameter 'manifest_id'"),
+            "unexpected error: {}",
+            error.error
+        );
+    }
+
+    #[test]
+    fn tool_call_json_envelope_with_manifest_matches_schema() {
+        let identity = crate::responses::ManifestIdentity {
+            manifest_id: "analytics_dev".to_string(),
+            surface: "local".to_string(),
+            storage_instance_id: "analytics-dev".to_string(),
+        };
+        let envelope = tool_call_success_envelope(
+            "tool call search",
+            serde_json::json!({"success": true, "count": 1, "data": [{"unique_id": "model.pkg.orders"}]}),
+            7,
+            Some(identity),
+        );
+        let payload = serde_json::to_value(envelope).expect("serialize envelope");
+        assert_cli_envelope_schema(&payload);
+        assert_eq!(payload["manifest"]["manifest_id"], "analytics_dev");
+        assert_eq!(payload["manifest"]["surface"], "local");
+        assert_eq!(payload["manifest"]["storage_instance_id"], "analytics-dev");
     }
 
     #[tokio::test]

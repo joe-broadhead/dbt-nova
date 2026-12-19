@@ -11,6 +11,54 @@ pub const DEFAULT_TEST_COVERAGE_COLUMNS_LIMIT: usize = 50;
 pub const DEFAULT_CONFIDENCE: &str = "medium";
 pub const DEFAULT_ENTITY_SCOPE: &str = "entity";
 
+/// MCP tools whose parameter contract accepts an optional `manifest_id`
+/// manifest-scope selector.
+pub const MANIFEST_SELECTOR_TOOL_NAMES: [&str; 37] = [
+    "search",
+    "search_indicator",
+    "indicator_inventory",
+    "search_columns",
+    "column_inventory",
+    "compare_grains",
+    "find_entity_overlap",
+    "modelling_consistency_report",
+    "get_entity",
+    "list_entities",
+    "get_lineage",
+    "get_sql",
+    "get_columns",
+    "diff_entities",
+    "get_impact",
+    "validate_dag",
+    "run_eval",
+    "replay_tool_trace",
+    "show_metadata",
+    "reload_manifest",
+    "warm_manifest",
+    "list_tags",
+    "list_packages",
+    "list_databases",
+    "get_column_lineage",
+    "get_test_coverage",
+    "get_metadata_score",
+    "get_metadata_audit",
+    "get_agent_readiness",
+    "batch_get_entities",
+    "find_by_path",
+    "search_recipes",
+    "get_recipe",
+    "run_recipe",
+    "get_undocumented",
+    "get_context",
+    "execute_sql",
+];
+
+/// Whether an MCP tool's parameter contract supports a `manifest_id` selector.
+#[must_use]
+pub fn tool_supports_manifest_selection(tool_name: &str) -> bool {
+    MANIFEST_SELECTOR_TOOL_NAMES.contains(&tool_name)
+}
+
 /// Default `true` for boolean parameters.
 #[must_use]
 pub fn default_true() -> bool {

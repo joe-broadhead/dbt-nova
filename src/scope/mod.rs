@@ -46,6 +46,164 @@ pub struct ScopeStats {
     pub idle_ttl_secs: u64,
 }
 
+impl ScopeView {
+    /// Build a legacy single-scope view from the active runtime config.
+    #[must_use]
+    pub fn legacy_from_config(
+        config: &crate::config::DbtNovaConfig,
+        status: &'static str,
+        last_error: Option<String>,
+    ) -> Self {
+        let source = manifest_source(config);
+        Self {
+            manifest_id: LEGACY_MANIFEST_ID.to_string(),
+            status,
+            resident: status == "resident",
+            storage_instance_id: config.storage_instance_id.clone(),
+            sql_provider: config.sql_provider.clone(),
+            read_only_posture: read_only_posture(config),
+            source_kind: crate::deploy::manifest_source_kind(source).to_string(),
+            source_hint: crate::utils::sanitize_uri(source),
+            last_error: last_error.map(|error| sanitize_scope_error(&error, source)),
+            last_used_age_ms: (status == "resident").then_some(0),
+        }
+    }
+
+    /// Restrict a view for a surface whose scope grants are not `["*"]`.
+    pub fn redact_for_restricted_surface(&mut self) {
+        let source_hint = self.source_hint.clone();
+        if let Some(error) = self.last_error.take() {
+            let mut sanitized = error;
+            if !source_hint.is_empty() && source_hint != "<manifest>" {
+                sanitized = sanitized.replace(&source_hint, "<manifest>");
+            }
+            sanitized = redact_path_tokens(&sanitized);
+            self.last_error = Some(sanitize_scope_error(&sanitized, ""));
+        }
+        self.source_hint.clone_from(&self.source_kind);
+    }
+}
+
+fn redact_path_tokens(message: &str) -> String {
+    fn push_token(output: &mut String, token: &mut String) {
+        if token.is_empty() {
+            return;
+        }
+        let trimmed = token.trim_end_matches(':').trim_end_matches('.');
+        let looks_like_path = trimmed.starts_with('/')
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed.contains("://")
+            || trimmed.contains('\\')
+            || (trimmed.contains('/') && trimmed.contains(".json"));
+        if looks_like_path {
+            output.push_str("<manifest>");
+        } else {
+            output.push_str(token);
+        }
+        token.clear();
+    }
+
+    let mut output = String::with_capacity(message.len());
+    let mut token = String::new();
+    for ch in message.chars() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '<' | '>'
+            )
+        {
+            push_token(&mut output, &mut token);
+            output.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    push_token(&mut output, &mut token);
+    output
+}
+
+fn manifest_source(config: &crate::config::DbtNovaConfig) -> &str {
+    if config.manifest_uri.trim().is_empty() {
+        config.manifest_path.as_str()
+    } else {
+        config.manifest_uri.as_str()
+    }
+}
+
+fn read_only_posture(config: &crate::config::DbtNovaConfig) -> Option<&'static str> {
+    crate::warehouse::resolve_sql_provider(config)
+        .ok()
+        .map(|provider| provider.read_only_capability(config).posture.as_str())
+}
+
+fn scope_view_from_plan(
+    scope: &ScopePlan,
+    status: &'static str,
+    resident: bool,
+    last_error: Option<String>,
+    last_used_age_ms: Option<u128>,
+) -> ScopeView {
+    ScopeView {
+        manifest_id: scope.manifest_id.clone(),
+        status,
+        resident,
+        storage_instance_id: scope.config.storage_instance_id.clone(),
+        sql_provider: scope.config.sql_provider.clone(),
+        read_only_posture: read_only_posture(&scope.config),
+        source_kind: scope.source_kind.to_string(),
+        source_hint: scope.source_hint.clone(),
+        last_error,
+        last_used_age_ms,
+    }
+}
+
+/// Build configured scope views for a one-shot CLI `list_manifests` call.
+///
+/// Only the active scope has been loaded by the one-shot process, so it is the
+/// sole resident scope; invalid scopes keep their sanitized validation error.
+#[must_use]
+pub fn configured_scope_views(plan: &DeployPlan, active_manifest_id: &str) -> Vec<ScopeView> {
+    plan.scopes
+        .values()
+        .map(|scope| {
+            let (status, resident, last_error) = if let Some(error) = &scope.validation_error {
+                (
+                    "invalid",
+                    false,
+                    Some(sanitize_scope_error(error, &scope.source_raw)),
+                )
+            } else if scope.manifest_id == active_manifest_id {
+                ("resident", true, None)
+            } else {
+                ("configured", false, None)
+            };
+            let last_used_age_ms = resident.then_some(0);
+            scope_view_from_plan(scope, status, resident, last_error, last_used_age_ms)
+        })
+        .collect()
+}
+
+/// Shared payload shape for MCP and CLI `list_manifests`.
+#[must_use]
+pub fn list_manifests_payload(
+    surface: &str,
+    deployment_contract: bool,
+    default_manifest_id: &str,
+    process_default_manifest_id: Option<&str>,
+    stats: &ScopeStats,
+    scopes: &[ScopeView],
+) -> serde_json::Value {
+    json!({
+        "surface": surface,
+        "deployment_contract": deployment_contract,
+        "default_manifest_id": default_manifest_id,
+        "process_default_manifest_id": process_default_manifest_id,
+        "scope_stats": stats,
+        "scopes": scopes,
+    })
+}
+
 /// Resolves manifest ids to loaded search handles.
 pub struct ScopeManager {
     backend: Backend,
@@ -147,6 +305,28 @@ impl ScopeManager {
     #[must_use]
     pub fn deploy_file(&self) -> Option<&str> {
         self.deploy_file.as_deref()
+    }
+
+    /// Active runtime configuration without loading any manifest.
+    ///
+    /// # Errors
+    /// Returns an error when a registry-backed manager has no default scope.
+    pub async fn process_config(
+        &self,
+    ) -> std::result::Result<crate::config::DbtNovaConfig, DbtNovaError> {
+        match &self.backend {
+            Backend::Legacy(handle) => Ok(handle.config_snapshot().await),
+            Backend::Registry(state) => state
+                .scopes
+                .get(&self.default_manifest_id)
+                .map(|scope| scope.config.clone())
+                .ok_or_else(|| {
+                    DbtNovaError::ServerError(format!(
+                        "default manifest scope '{}' is not configured",
+                        self.default_manifest_id
+                    ))
+                }),
+        }
     }
 
     /// Whether the deployment contract controls manifest sources.
@@ -560,6 +740,7 @@ impl ScopeManager {
     pub async fn views(&self) -> Vec<ScopeView> {
         match &self.backend {
             Backend::Legacy(handle) => {
+                let config = handle.config_snapshot().await;
                 let status = handle.status().await;
                 let (status_label, last_error) = match status {
                     ManifestStatus::Ready { .. } | ManifestStatus::Refreshing { .. } => {
@@ -568,18 +749,11 @@ impl ScopeManager {
                     ManifestStatus::Loading { .. } => ("loading", None),
                     ManifestStatus::Failed { error } => ("failed", Some(error)),
                 };
-                vec![ScopeView {
-                    manifest_id: LEGACY_MANIFEST_ID.to_string(),
-                    status: status_label,
-                    resident: status_label == "resident",
-                    storage_instance_id: String::new(),
-                    sql_provider: String::new(),
-                    read_only_posture: None,
-                    source_kind: "legacy".to_string(),
-                    source_hint: "<process environment>".to_string(),
+                vec![ScopeView::legacy_from_config(
+                    &config,
+                    status_label,
                     last_error,
-                    last_used_age_ms: None,
-                }]
+                )]
             }
             Backend::Registry(state) => {
                 let resident = state.resident.read().await;
@@ -603,31 +777,23 @@ impl ScopeManager {
                         } else {
                             "configured"
                         };
-                        ScopeView {
-                            manifest_id: scope.manifest_id.clone(),
+                        let last_error = scope
+                            .validation_error
+                            .as_ref()
+                            .map(|error| sanitize_scope_error(error, &scope.source_raw))
+                            .or_else(|| {
+                                failure.map(|entry| {
+                                    sanitize_scope_error(&entry.message, &scope.source_raw)
+                                })
+                            });
+                        scope_view_from_plan(
+                            scope,
                             status,
-                            resident: resident_entry.is_some(),
-                            storage_instance_id: scope.config.storage_instance_id.clone(),
-                            sql_provider: scope.config.sql_provider.clone(),
-                            read_only_posture: crate::warehouse::resolve_sql_provider(
-                                &scope.config,
-                            )
-                            .ok()
-                            .map(|provider| {
-                                provider
-                                    .read_only_capability(&scope.config)
-                                    .posture
-                                    .as_str()
-                            }),
-                            source_kind: scope.source_kind.to_string(),
-                            source_hint: scope.source_hint.clone(),
-                            last_error: scope
-                                .validation_error
-                                .clone()
-                                .or_else(|| failure.map(|entry| entry.message.clone())),
-                            last_used_age_ms: resident_entry
+                            resident_entry.is_some(),
+                            last_error,
+                            resident_entry
                                 .map(|entry| now.duration_since(entry.last_used).as_millis()),
-                        }
+                        )
                     })
                     .collect()
             }
@@ -641,6 +807,15 @@ fn sanitize_scope_error(message: &str, raw_source: &str) -> String {
     } else {
         message.replace(raw_source, "<manifest>")
     };
+    if !raw_source.is_empty() {
+        let sanitized_source = crate::utils::sanitize_uri(raw_source);
+        if !sanitized_source.is_empty()
+            && sanitized_source != raw_source
+            && sanitized_source != "<manifest>"
+        {
+            sanitized = sanitized.replace(&sanitized_source, "<manifest>");
+        }
+    }
     if sanitized.len() > 300 {
         let mut end = 300;
         while !sanitized.is_char_boundary(end) {
@@ -1072,5 +1247,69 @@ mod tests {
         };
         assert!(surface.allows("prod"));
         assert!(!surface.allows("dev"));
+    }
+
+    #[test]
+    fn legacy_views_populate_fields_from_active_config() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let config = crate::config::DbtNovaConfig {
+            manifest_path: manifest.display().to_string(),
+            manifest_refresh_secs: 0,
+            storage_dir: temp.path().join("storage").display().to_string(),
+            storage_instance_id: "legacy-instance".to_string(),
+            sql_provider: "postgres".to_string(),
+            search: crate::config::SearchConfig {
+                enable_vector_search: false,
+                enable_sparse_search: false,
+                enable_reranker: false,
+                ..crate::config::SearchConfig::default()
+            },
+            ..crate::config::DbtNovaConfig::default()
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let handle = ManifestSearchHandle::spawn(config.clone());
+            handle.wait_ready().await.expect("manifest loads");
+            let manager = ScopeManager::legacy(handle);
+            let views = manager.views().await;
+            assert_eq!(views.len(), 1);
+            let view = &views[0];
+            assert_eq!(view.status, "resident");
+            assert!(view.resident);
+            assert_eq!(view.storage_instance_id, "legacy-instance");
+            assert_eq!(view.sql_provider, "postgres");
+            assert_eq!(view.read_only_posture, Some("enforced"));
+            assert_eq!(view.source_kind, "file");
+            assert_eq!(view.last_used_age_ms, Some(0));
+            assert_eq!(
+                view.source_hint,
+                crate::utils::sanitize_uri(&config.manifest_path)
+            );
+        });
+    }
+
+    #[test]
+    fn restricted_surface_view_redacts_source_hint_and_last_error_paths() {
+        let mut view = ScopeView {
+            manifest_id: "prod".to_string(),
+            status: "failed",
+            resident: false,
+            storage_instance_id: "prod-storage".to_string(),
+            sql_provider: "databricks".to_string(),
+            read_only_posture: Some("declared"),
+            source_kind: "file".to_string(),
+            source_hint: "/srv/secret/manifests/prod.json".to_string(),
+            last_error: Some(
+                "failed to read /srv/secret/manifests/prod.json: permission denied".to_string(),
+            ),
+            last_used_age_ms: None,
+        };
+        view.redact_for_restricted_surface();
+        assert_eq!(view.source_hint, "file");
+        let error = view.last_error.as_deref().expect("last_error retained");
+        assert!(!error.contains("/srv/secret"), "leaked path: {error}");
+        assert!(error.contains("<manifest>"), "unexpected error: {error}");
     }
 }
