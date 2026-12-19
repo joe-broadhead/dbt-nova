@@ -23,7 +23,8 @@ use sqlparser::ast::{
     Expr, ObjectName, Query, SetExpr, Statement, TableFactor, UtilityOption, Value, Visit, Visitor,
 };
 use sqlparser::dialect::{
-    BigQueryDialect, DatabricksDialect, DuckDbDialect, GenericDialect, SnowflakeDialect,
+    BigQueryDialect, DatabricksDialect, DuckDbDialect, GenericDialect, PostgreSqlDialect,
+    SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 
@@ -38,6 +39,7 @@ pub(crate) enum ProviderKind {
     BigQuery,
     DuckDb,
     Snowflake,
+    Postgres,
     Generic,
 }
 
@@ -56,6 +58,8 @@ impl ProviderKind {
             Self::DuckDb
         } else if name.eq_ignore_ascii_case("snowflake") {
             Self::Snowflake
+        } else if name.eq_ignore_ascii_case("postgres") {
+            Self::Postgres
         } else {
             Self::Generic
         }
@@ -68,6 +72,7 @@ impl ProviderKind {
             Self::BigQuery => "BigQuery",
             Self::DuckDb => "DuckDB",
             Self::Snowflake => "Snowflake",
+            Self::Postgres => "PostgreSQL",
             Self::Generic => "SQL",
         }
     }
@@ -89,6 +94,7 @@ impl ProviderKind {
             Self::Databricks => Parser::parse_sql(&DatabricksDialect, statement),
             Self::DuckDb => Parser::parse_sql(&DuckDbDialect, statement),
             Self::Snowflake => Parser::parse_sql(&SnowflakeDialect {}, statement),
+            Self::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, statement),
             Self::Generic => Parser::parse_sql(&GenericDialect {}, statement),
         }
     }
@@ -114,6 +120,11 @@ impl ProviderKind {
                 external_functions: &[],
                 system_function_prefixes: SNOWFLAKE_SYSTEM_FUNCTION_PREFIXES,
                 deny_stage_relations: true,
+            },
+            Self::Postgres => ProviderRules {
+                external_functions: POSTGRES_EXTERNAL_ACCESS_FUNCTIONS,
+                system_function_prefixes: &[],
+                deny_stage_relations: false,
             },
             Self::Generic => ProviderRules::EMPTY,
         }
@@ -431,11 +442,35 @@ const BIGQUERY_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &["external_query"];
 
 const SNOWFLAKE_SYSTEM_FUNCTION_PREFIXES: &[&str] = &["system$"];
 
+const POSTGRES_EXTERNAL_ACCESS_FUNCTIONS: &[&str] = &[
+    "dblink",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_exec",
+    "lo_export",
+    "lo_import",
+    "pg_ls_archive_statusdir",
+    "pg_ls_dir",
+    "pg_ls_logdir",
+    "pg_ls_tmpdir",
+    "pg_ls_waldir",
+    "pg_read_binary_file",
+    "pg_read_file",
+    "pg_stat_file",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PROVIDERS: [&str; 5] = ["generic", "duckdb", "databricks", "bigquery", "snowflake"];
+    const PROVIDERS: [&str; 6] = [
+        "generic",
+        "duckdb",
+        "databricks",
+        "bigquery",
+        "snowflake",
+        "postgres",
+    ];
 
     fn assert_allowed(sql: &str, provider: &str) {
         validate_sql(sql, provider)
@@ -751,5 +786,26 @@ mod tests {
                 || error.to_string().contains("Invalid SQL syntax"),
             "unexpected denial: {error}"
         );
+    }
+
+    #[test]
+    fn denies_postgres_external_access_functions() {
+        let cases = [
+            "select pg_read_file('/etc/passwd')",
+            "select pg_read_binary_file('/etc/passwd')",
+            "select pg_ls_dir('/tmp')",
+            "select pg_stat_file('/etc/passwd')",
+            "select lo_import('/etc/passwd')",
+            "select lo_export(1, '/tmp/out')",
+            "select * from dblink('host=other dbname=prod', 'select 1') as t(x int)",
+            "select dblink_exec('host=other dbname=prod', 'select 1')",
+        ];
+
+        for sql in cases {
+            assert_denied(sql, "postgres", "external access");
+        }
+
+        // The rule is provider-scoped.
+        assert_allowed("select pg_read_file('/etc/passwd')", "duckdb");
     }
 }

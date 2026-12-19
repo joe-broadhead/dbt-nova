@@ -31,8 +31,8 @@ See [Configuration](../configuration/reference.md) for full limits.
 provider is called. It accepts a single `SELECT` or `EXPLAIN` statement and
 rejects DML/DDL, multi-statement requests, `SELECT INTO`, `EXPLAIN ANALYZE` /
 `EXPLAIN ESTIMATE`, locking reads (`FOR UPDATE` / `FOR SHARE`), DuckDB file
-scans, Databricks `READ_FILES`, BigQuery `EXTERNAL_QUERY`, and Snowflake
-`SYSTEM$*` functions.
+scans, Databricks `READ_FILES`, BigQuery `EXTERNAL_QUERY`, Snowflake
+`SYSTEM$*` functions, and PostgreSQL file/dblink functions.
 
 The policy is a statement-shape guard, not an authorization layer. It cannot
 prove that the configured credential is read-only, and it does not inspect

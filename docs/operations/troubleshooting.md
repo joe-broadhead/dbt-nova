@@ -64,7 +64,7 @@
 1. Only a single SELECT or EXPLAIN SELECT statement is permitted
 2. `EXPLAIN ANALYZE` and `EXPLAIN ESTIMATE` are rejected because they execute the statement
 3. Locking reads (`FOR UPDATE` / `FOR SHARE`) are rejected
-4. Provider system or external-access functions (Snowflake `SYSTEM$*`, BigQuery `EXTERNAL_QUERY`, Databricks `READ_FILES`, DuckDB file scans) are rejected
+4. Provider system or external-access functions (Snowflake `SYSTEM$*`, BigQuery `EXTERNAL_QUERY`, Databricks `READ_FILES`, DuckDB file scans, PostgreSQL file/dblink functions) are rejected
 5. Remove any DDL/DML (DROP, DELETE, INSERT, UPDATE)
 6. CTEs are allowed within SELECT
 

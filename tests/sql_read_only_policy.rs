@@ -5,7 +5,14 @@
 
 use dbt_nova::tools::sql::validate_sql_statement_for_provider;
 
-const PROVIDERS: [&str; 5] = ["generic", "duckdb", "databricks", "bigquery", "snowflake"];
+const PROVIDERS: [&str; 6] = [
+    "generic",
+    "duckdb",
+    "databricks",
+    "bigquery",
+    "snowflake",
+    "postgres",
+];
 
 #[test]
 fn plain_select_and_explain_remain_allowed() {
