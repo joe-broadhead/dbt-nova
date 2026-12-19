@@ -196,14 +196,14 @@ async fn start_with_config_and_shutdown(
 
     let server = DbtNovaServer::new_with_exposed_tools(searcher.clone(), &exposed_tools);
     match transport {
-        ServerTransport::Stdio => serve_stdio(server, shutdown).await,
+        ServerTransport::Stdio => Box::pin(serve_stdio(server, shutdown)).await,
         ServerTransport::StreamableHttp => {
-            serve_streamable_http(
+            Box::pin(serve_streamable_http(
                 server,
                 searcher,
                 http_settings.expect("HTTP settings are initialized for streamable HTTP"),
                 shutdown,
-            )
+            ))
             .await
         }
     }
@@ -270,7 +270,7 @@ async fn serve_streamable_http(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let mut transport_config = StreamableHttpServerConfig::default();
-    transport_config.stateful_mode = settings.stateful_mode;
+    transport_config.legacy_session_mode = settings.stateful_mode;
     transport_config.sse_keep_alive = secs_to_option(settings.sse_keep_alive_secs);
     transport_config.sse_retry = secs_to_option(settings.sse_retry_secs);
     transport_config.cancellation_token = shutdown.clone();
