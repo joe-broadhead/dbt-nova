@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -51,6 +50,8 @@ pub struct DeployScopeValidation {
     pub sql_max_chunks: usize,
     pub source_kind: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,8 +181,9 @@ pub fn build_config_validate_tool_response(
     active_config: &DbtNovaConfig,
     _params: &ConfigValidateParams,
 ) -> Result<JsonValue> {
+    let deploy = build_deploy_validation(active_config);
     let config = validate_runtime_config(active_config.clone())?;
-    let payload = build_config_validate_payload(&config);
+    let payload = build_config_validate_payload_with_deploy(&config, deploy);
     serde_json::to_value(SuccessResponse::new(payload, 1))
         .map_err(|error| DbtNovaError::ServerError(error.to_string()))
 }
@@ -222,10 +224,18 @@ pub fn run_show_command(args: &ConfigShowArgs) -> DispatchResult {
 /// Returns an error when configuration validation fails or output serialization fails.
 pub fn run_validate_command(args: &ConfigValidateArgs) -> DispatchResult {
     let started = Instant::now();
-    let config = validate_runtime_config(DbtNovaConfig::from_env())
-        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    run_validate_command_with_config(args, DbtNovaConfig::from_env(), started)
+}
 
-    let payload = build_config_validate_payload(&config);
+fn run_validate_command_with_config(
+    args: &ConfigValidateArgs,
+    config: DbtNovaConfig,
+    started: Instant,
+) -> DispatchResult {
+    let deploy = build_deploy_validation(&config);
+    let config = validate_runtime_config(config)
+        .map_err(|error| render_or_propagate_error(args, error, started.elapsed().as_millis()))?;
+    let payload = build_config_validate_payload_with_deploy(&config, deploy);
 
     if args.json {
         let envelope =
@@ -236,7 +246,11 @@ pub fn run_validate_command(args: &ConfigValidateArgs) -> DispatchResult {
         })?;
         println!("{out}");
     } else {
-        println!("config is valid");
+        if payload.valid {
+            println!("config is valid");
+        } else {
+            println!("config is invalid");
+        }
         println!("  runtime_preset: {}", payload.runtime_preset);
         println!("  storage_instance_id: {}", payload.storage_instance_id);
         println!("  embedding_cache_dir: {}", payload.embedding_cache_dir);
@@ -285,6 +299,23 @@ pub fn run_validate_command(args: &ConfigValidateArgs) -> DispatchResult {
                 println!("    - {warning}");
             }
         }
+        if let Some(deploy) = &payload.deploy {
+            if let Some(error) = &deploy.error {
+                println!("  deploy_error: {error}");
+            }
+            for scope in &deploy.scopes {
+                if let Some(error) = &scope.error {
+                    println!("  scope_error[{}]: {error}", scope.manifest_id);
+                }
+            }
+        }
+    }
+
+    if !payload.valid {
+        return Err(DispatchError {
+            error: DbtNovaError::InvalidParams("configuration is invalid".to_string()),
+            rendered: true,
+        });
     }
 
     Ok(())
@@ -326,9 +357,19 @@ fn redacted_config_show_value(config: &DbtNovaConfig) -> Result<JsonValue> {
     Ok(value)
 }
 
+#[cfg(test)]
 fn build_config_validate_payload(config: &DbtNovaConfig) -> ConfigValidateData {
     let deploy = build_deploy_validation(config);
-    let valid = deploy.as_ref().is_none_or(|deploy| deploy.error.is_none());
+    build_config_validate_payload_with_deploy(config, deploy)
+}
+
+fn build_config_validate_payload_with_deploy(
+    config: &DbtNovaConfig,
+    deploy: Option<DeployValidation>,
+) -> ConfigValidateData {
+    let valid = deploy.as_ref().is_none_or(|deploy| {
+        deploy.error.is_none() && deploy.scopes.iter().all(|scope| scope.status == "ok")
+    });
     ConfigValidateData {
         valid,
         runtime_preset: config.runtime_preset.as_str().to_string(),
@@ -340,37 +381,20 @@ fn build_config_validate_payload(config: &DbtNovaConfig) -> ConfigValidateData {
 }
 
 fn build_deploy_validation(config: &DbtNovaConfig) -> Option<DeployValidation> {
-    if config.deploy_file.trim().is_empty() {
-        return None;
-    }
-    let active = config.manifest_id.trim();
-    let active_override = if active.is_empty() || active == "default" {
-        None
-    } else {
-        Some(active)
-    };
-    match crate::deploy::DeployPlan::load(
-        Path::new(config.deploy_file.trim()),
-        config,
-        active_override,
-    ) {
-        Ok(plan) => {
+    let configured = !config.deploy_file.trim().is_empty();
+    match crate::deploy::load_deploy_plan_for_runtime_config(config) {
+        Ok(Some(plan)) => {
             let all_ids = plan.manifest_ids();
             let mut pinned = std::collections::BTreeSet::from([plan.default_scope.clone()]);
             for surface in &plan.surfaces {
                 pinned.insert(surface.default_manifest_id.clone());
             }
-            Some(DeployValidation {
-                configured: true,
-                error: None,
-                default_scope: plan.default_scope.clone(),
-                default_surface: plan.default_surface.clone(),
-                pinned_scopes: pinned.into_iter().collect(),
-                scope_max_resident: plan.scope_max_resident,
-                scopes: plan
-                    .scopes
-                    .values()
-                    .map(|scope| DeployScopeValidation {
+            let scopes: Vec<DeployScopeValidation> = plan
+                .scopes
+                .values()
+                .map(|scope| {
+                    let error = scope.validation_error.clone();
+                    DeployScopeValidation {
                         manifest_id: scope.manifest_id.clone(),
                         storage_instance_id: scope.config.storage_instance_id.clone(),
                         sql_provider: scope.config.sql_provider.clone(),
@@ -378,12 +402,34 @@ fn build_deploy_validation(config: &DbtNovaConfig) -> Option<DeployValidation> {
                         sql_max_byte_limit: scope.config.sql_max_byte_limit,
                         sql_max_chunks: scope.config.sql_max_chunks,
                         source_kind: scope.source_kind.to_string(),
-                        status: scope
-                            .validation_error
-                            .clone()
-                            .unwrap_or_else(|| "ok".to_string()),
-                    })
-                    .collect(),
+                        status: if error.is_some() {
+                            "invalid".to_string()
+                        } else {
+                            "ok".to_string()
+                        },
+                        error,
+                    }
+                })
+                .collect();
+            let scope_errors: Vec<String> = scopes
+                .iter()
+                .filter_map(|scope| {
+                    scope
+                        .error
+                        .as_ref()
+                        .map(|error| format!("scope '{}': {error}", scope.manifest_id))
+                })
+                .collect();
+            let error = (!scope_errors.is_empty())
+                .then(|| format!("invalid deployment scope(s): {}", scope_errors.join("; ")));
+            Some(DeployValidation {
+                configured: true,
+                error,
+                default_scope: plan.default_scope.clone(),
+                default_surface: plan.default_surface.clone(),
+                pinned_scopes: pinned.into_iter().collect(),
+                scope_max_resident: plan.scope_max_resident,
+                scopes,
                 surfaces: plan
                     .surfaces
                     .iter()
@@ -396,8 +442,9 @@ fn build_deploy_validation(config: &DbtNovaConfig) -> Option<DeployValidation> {
                     .collect(),
             })
         }
+        Ok(None) => None,
         Err(error) => Some(DeployValidation {
-            configured: true,
+            configured,
             error: Some(error.to_string()),
             default_scope: String::new(),
             default_surface: String::new(),
@@ -651,9 +698,10 @@ mod tests {
 
     use super::{
         build_config_show_tool_response, build_config_validate_payload,
-        build_config_validate_tool_response, config_for_show, validate_runtime_config,
+        build_config_validate_tool_response, config_for_show, run_validate_command_with_config,
+        validate_runtime_config,
     };
-    use crate::cli::args::ConfigShowArgs;
+    use crate::cli::args::{ConfigShowArgs, ConfigValidateArgs};
     use crate::config::{
         DbtNovaConfig, HostedAuthConfig, HostedAuthMode, RuntimePreset, ServerTransport,
     };
@@ -1084,5 +1132,132 @@ mod tests {
         assert_eq!(deploy.scopes.len(), 2);
         assert_eq!(deploy.default_scope, "dev");
         assert_eq!(deploy.surfaces.len(), 1);
+        assert!(
+            deploy
+                .scopes
+                .iter()
+                .all(|scope| scope.status == "ok" && scope.error.is_none())
+        );
+    }
+
+    fn deploy_fixture(temp: &TempDir, scope_blocks: &str) -> String {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minimal.json");
+        let deploy_path = temp.path().join("nova.deploy.yaml");
+        let content =
+            format!("schema: nova.deploy/v1\ndefault_scope: dev\nscopes:\n{scope_blocks}")
+                .replace("__MANIFEST__", &manifest.display().to_string())
+                .replace("__TEMP__", &temp.path().display().to_string());
+        fs::write(&deploy_path, content).expect("write deploy file");
+        deploy_path.display().to_string()
+    }
+
+    #[test]
+    fn config_validate_rejects_invalid_non_default_scope_and_cli_exits_nonzero() {
+        let temp = TempDir::new().expect("temp dir");
+        let deploy_file = deploy_fixture(
+            &temp,
+            r#"  - manifest_id: dev
+    manifest:
+      path: __MANIFEST__
+    storage:
+      instance_id: cfg-dev
+      dir: __TEMP__/dev-storage
+  - manifest_id: prod
+    manifest:
+      path: __MANIFEST__
+    storage:
+      instance_id: cfg-prod
+      dir: __TEMP__/prod-storage
+    sql:
+      provider: oracle
+"#,
+        );
+        let config = DbtNovaConfig {
+            deploy_file,
+            manifest_path: String::new(),
+            ..DbtNovaConfig::default()
+        };
+
+        let payload = build_config_validate_payload(&config);
+        assert!(!payload.valid, "invalid scope must fail validation");
+        let deploy = payload.deploy.expect("deploy validation");
+        let error = deploy.error.expect("deploy error");
+        assert!(error.contains("scope 'prod'"), "unexpected error: {error}");
+        assert!(
+            error.contains("Unknown SQL provider") && error.contains("postgres"),
+            "expected provider registry error: {error}"
+        );
+        let prod = deploy
+            .scopes
+            .iter()
+            .find(|scope| scope.manifest_id == "prod")
+            .expect("prod scope");
+        assert_eq!(prod.status, "invalid");
+        assert!(
+            prod.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Unknown SQL provider"))
+        );
+
+        let args = ConfigValidateArgs { json: true };
+        let error = run_validate_command_with_config(&args, config, std::time::Instant::now())
+            .expect_err("invalid config validate must exit non-zero");
+        assert!(error.rendered);
+        assert!(error.error.to_string().contains("configuration is invalid"));
+    }
+
+    #[test]
+    fn config_validate_uses_startup_deploy_loader_conflict_checks() {
+        let temp = TempDir::new().expect("temp dir");
+        let deploy_file = deploy_fixture(
+            &temp,
+            r#"  - manifest_id: dev
+    manifest:
+      path: __MANIFEST__
+    storage:
+      instance_id: cfg-dev
+      dir: __TEMP__/dev-storage
+  - manifest_id: prod
+    manifest:
+      path: __MANIFEST__
+    storage:
+      instance_id: cfg-prod
+      dir: __TEMP__/prod-storage
+"#,
+        );
+        let explicit_path = DbtNovaConfig {
+            deploy_file: deploy_file.clone(),
+            manifest_path: "explicit-manifest.json".to_string(),
+            manifest_path_explicit: true,
+            ..DbtNovaConfig::default()
+        };
+        let payload = build_config_validate_payload(&explicit_path);
+        assert!(!payload.valid);
+        let error = payload
+            .deploy
+            .and_then(|deploy| deploy.error)
+            .expect("deploy conflict error");
+        assert!(
+            error.contains("cannot be combined with an explicit manifest path or URI"),
+            "unexpected error: {error}"
+        );
+
+        let inherited_artifact = DbtNovaConfig {
+            deploy_file,
+            manifest_path: String::new(),
+            bootstrap_uri: "s3://bucket/bootstrap.json".to_string(),
+            ..DbtNovaConfig::default()
+        };
+        let payload = build_config_validate_payload(&inherited_artifact);
+        assert!(!payload.valid);
+        let error = payload
+            .deploy
+            .and_then(|deploy| deploy.error)
+            .expect("artifact conflict error");
+        assert!(
+            error.contains("process-level and cannot be applied to multiple deployment scopes"),
+            "unexpected error: {error}"
+        );
     }
 }

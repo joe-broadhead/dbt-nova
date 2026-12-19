@@ -1520,3 +1520,34 @@ fn denylist_takes_precedence_over_allowlist() {
     assert!(!resolved.contains("execute_sql"));
     assert_eq!(resolved.len(), 1);
 }
+
+#[test]
+fn validate_rejects_unknown_sql_provider_and_lists_registry_names() {
+    let error = DbtNovaConfig {
+        sql_provider: "oracle".to_string(),
+        ..base_config()
+    }
+    .validate()
+    .expect_err("unknown SQL provider must fail validation");
+    let message = error.to_string();
+    assert!(message.contains("Unknown SQL provider: oracle"));
+    for provider in crate::warehouse::available_sql_provider_names() {
+        assert!(
+            message.contains(provider),
+            "provider '{provider}' missing from validation error: {message}"
+        );
+    }
+    assert!(message.contains("postgres"));
+}
+
+#[test]
+fn validate_accepts_every_registered_sql_provider() {
+    for provider in crate::warehouse::available_sql_provider_names() {
+        DbtNovaConfig {
+            sql_provider: provider.to_string(),
+            ..base_config()
+        }
+        .validate()
+        .unwrap_or_else(|error| panic!("registered provider '{provider}' failed: {error}"));
+    }
+}

@@ -144,6 +144,26 @@ pub fn load_deploy_plan(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
     Ok(Some(plan))
 }
 
+/// Load the deployment plan for validation of an active runtime config.
+///
+/// Scope configs resolved from a deployment file carry the source path/URI
+/// that the file declared. Re-running the process-level explicit-source guard
+/// against those values would reject a valid plan, so scope-derived configs
+/// are normalized first. The deployment plan validation itself, including
+/// multi-scope artifact restrictions, still runs through [`load_deploy_plan`].
+///
+/// # Errors
+/// Same as [`load_deploy_plan`].
+pub fn load_deploy_plan_for_runtime_config(config: &DbtNovaConfig) -> Result<Option<DeployPlan>> {
+    let mut validation_config = config.clone();
+    if validation_config.deploy_scope_managed {
+        validation_config.deploy_scope_managed = false;
+        validation_config.manifest_path_explicit = false;
+        validation_config.manifest_uri.clear();
+    }
+    load_deploy_plan(&validation_config)
+}
+
 /// Resolve the active scope config for one-shot CLI commands.
 ///
 /// # Errors
@@ -602,6 +622,7 @@ fn build_scope_plan(
 
     config.manifest_id.clone_from(&scope.manifest_id);
     config.deploy_file = deploy_file.display().to_string();
+    config.deploy_scope_managed = true;
     config.ensure_storage_instance_id();
 
     let validation_error = config.validate().err().map(|error| error.to_string());
@@ -610,7 +631,7 @@ fn build_scope_plan(
         manifest_id: scope.manifest_id.clone(),
         config,
         explicit_storage_alias,
-        source_kind: source_kind(&source_hint),
+        source_kind: manifest_source_kind(&source_hint),
         source_hint: crate::utils::sanitize_uri(&source_hint),
         source_raw: source_hint,
         validation_error,
@@ -683,7 +704,7 @@ fn resolve_relative(base_dir: &Path, value: &str) -> String {
     normalized.to_string_lossy().to_string()
 }
 
-fn source_kind(source: &str) -> &'static str {
+pub(crate) fn manifest_source_kind(source: &str) -> &'static str {
     let lower = source.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         "http"
@@ -1240,5 +1261,69 @@ surfaces:
         );
         let error = DeployPlan::load(&path, &base_config(), None).expect_err("surface");
         assert!(error.to_string().contains("unknown manifest_id"));
+    }
+
+    #[test]
+    fn validates_scope_sql_provider_against_provider_registry() {
+        let (_dir, path) = write_deploy(
+            r"
+schema: nova.deploy/v1
+default_scope: dev
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+    storage:
+      instance_id: dev-instance
+    sql:
+      provider: postgres
+  - manifest_id: prod
+    manifest:
+      path: ./b.json
+    storage:
+      instance_id: prod-instance
+    sql:
+      provider: oracle
+",
+        );
+        let plan = DeployPlan::load(&path, &base_config(), None).expect("valid default scope plan");
+        assert_eq!(plan.scopes["dev"].config.sql_provider, "postgres");
+        let error = plan.scopes["prod"]
+            .validation_error
+            .as_deref()
+            .expect("invalid non-default scope error");
+        assert!(error.contains("Unknown SQL provider: oracle"), "{error}");
+        for provider in crate::warehouse::available_sql_provider_names() {
+            assert!(
+                error.contains(provider),
+                "missing provider '{provider}': {error}"
+            );
+        }
+        assert!(error.contains("postgres"));
+
+        let (_dir, path) = write_deploy(
+            r"
+schema: nova.deploy/v1
+default_scope: dev
+scopes:
+  - manifest_id: dev
+    manifest:
+      path: ./a.json
+    sql:
+      provider: oracle
+",
+        );
+        let error = DeployPlan::load(&path, &base_config(), None)
+            .expect_err("invalid default scope provider must fail plan load");
+        let message = error.to_string();
+        assert!(
+            message.contains("default scope 'dev' is invalid"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Unknown SQL provider: oracle"),
+            "{message}"
+        );
+        assert!(message.contains("postgres"), "{message}");
     }
 }

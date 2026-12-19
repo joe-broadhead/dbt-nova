@@ -357,6 +357,9 @@ pub struct DbtNovaConfig {
     pub manifest_id: String,
     /// Deployment file path when this scope came from nova.deploy.yaml.
     pub deploy_file: String,
+    /// True when this config was resolved from a deployment-file scope.
+    #[serde(skip)]
+    pub deploy_scope_managed: bool,
     /// Default recipe directory (relative to manifest directory when relative path is provided)
     pub recipes_dir: String,
     /// Strict recipe parameter mode: forbids raw placeholder types and runtime placeholder type overrides.
@@ -532,6 +535,7 @@ impl Default for DbtNovaConfig {
             manifest_cache_dir: String::new(),
             manifest_id: "default".to_string(),
             deploy_file: String::new(),
+            deploy_scope_managed: false,
             recipes_dir: "analyses/recipes".to_string(),
             recipe_strict_params: false,
             manifest_refresh_secs: 300,
@@ -922,6 +926,7 @@ impl DbtNovaConfig {
         self.validate_result_profile_config()?;
         self.agent_modelling_audit.validate()?;
         self.hosted_auth.validate()?;
+        crate::warehouse::resolve_sql_provider(self)?;
 
         if self.entity_cache_size == 0 {
             warn!("entity cache disabled (entity_cache_size=0)");
