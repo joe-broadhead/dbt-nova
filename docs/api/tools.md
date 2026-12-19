@@ -1349,11 +1349,12 @@ List the manifest scopes visible to the current surface.
 
 Returns `surface`, `deployment_contract`, `default_manifest_id`,
 `process_default_manifest_id`, `scope_stats` (`resident_count`,
-`max_resident`, `idle_ttl_secs`), and one entry per scope with
+`loading_count`, `max_resident`, `idle_ttl_secs`), and one entry per scope with
 `manifest_id`, `status` (`resident`/`configured`/`loading`/`failed`/`invalid`),
 `resident`, `storage_instance_id`, `sql_provider`, `read_only_posture`, sanitized
-`source_kind` and `source_hint`, plus `last_error` when a load failed. Restricted
-surfaces reduce `source_hint` to the source kind.
+`source_kind` and `source_hint`, `last_used_age_ms` for resident scopes, plus
+`last_error` when a load failed or validation failed. Restricted surfaces reduce
+`source_hint` to the source kind and redact manifest paths from `last_error`.
 
 A scope that is configured but not resident is loaded lazily on first use.
 Scopes outside the surface's grants are omitted. The tool takes no arguments.

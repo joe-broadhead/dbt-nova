@@ -46,7 +46,7 @@ required.
 | `catalog.path` / `catalog.uri` | no | Optional `catalog.json` |
 | `storage.instance_id` | no | Explicit storage alias; required to share an instance between scopes |
 | `storage.dir` | no | Storage base directory for this scope |
-| `sql.provider` | no | `databricks`, `bigquery`, `snowflake`, or `duckdb` |
+| `sql.provider` | no | `databricks`, `bigquery`, `snowflake`, `duckdb`, or `postgres` |
 | `sql.max_*` | no | Per-scope result caps (`max_row_limit`, `max_byte_limit`, `max_chunks`, `max_poll_seconds`, `min_poll_interval_ms`); concurrency and queue limits stay process-level. A scope value of `0` inherits the process value and never widens it |
 | `recipes_dir` | no | Recipe analysis prefix |
 
@@ -83,12 +83,26 @@ are reserved.
 Hosted HTTP mounts one MCP endpoint per surface:
 
 - `/mcp/<surface>` for each declared surface
-- `/mcp` for the `default_surface`
+- `/mcp` and `/mcp/` for the `default_surface`
 
 Each surface has its own MCP session manager, so a session created on
-`/mcp/hosted` cannot be reused on `/mcp/local`. The tool catalog is filtered by
-the surface `tool_profile`, which lets an operator expose a discovery-only
-`agent` surface next to a SQL-enabled local surface.
+`/mcp/hosted` cannot be reused on `/mcp/local`. The bare `/mcp` alias and the
+explicit `/mcp/<default_surface>` path serve the same surface and share its
+session manager.
+
+Surface tool profiles are a narrowing layer over the process tool policy. The
+effective tool catalog for a surface is the intersection of its
+`tool_profile` and the process-exposed tools selected by
+`DBT_NOVA_TOOL_PROFILE`, `DBT_NOVA_TOOL_ALLOWLIST`, and
+`DBT_NOVA_TOOL_DENYLIST`. A surface profile can only remove tools; it cannot
+widen the process policy. For example, with the default process
+`DBT_NOVA_TOOL_PROFILE=agent`, a surface declaring `tool_profile: all` still
+does not expose `execute_sql` or operator tools. To allow SQL tools on such a
+surface, set the process policy explicitly (for example
+`DBT_NOVA_TOOL_PROFILE=all`, or an allowlist containing the desired tools) and
+keep the surface profile at least as broad as the intended surface catalog. The
+same intersection lets a discovery-only `agent` surface sit next to a
+SQL-enabled surface when the process policy allows SQL tools.
 
 ## Residency
 
@@ -115,7 +129,10 @@ failure can recover. Other pinned surface defaults recover when their surface
 receives a tool call.
 
 `list_manifests` reports `resident`, `configured`, `loading`, `failed`, and
-`invalid` scopes, plus the residency pool stats.
+`invalid` scopes, plus the residency pool stats
+(`resident_count`, `loading_count`, `max_resident`, `idle_ttl_secs`) and
+per-scope `last_used_age_ms`. Restricted surfaces redact `source_hint` to the
+source kind and sanitize `last_error` paths.
 
 ## Per-call selection
 

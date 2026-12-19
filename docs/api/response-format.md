@@ -26,8 +26,9 @@ budget metadata; API contract data is not nested under it.
 
 ## Manifest Identity
 
-Every MCP data-tool success response and the CLI `tool call` / `health check`
-envelopes include an additive top-level `manifest` object:
+Manifest-backed MCP data-tool success responses, CLI `tool call` envelopes for
+manifest-backed tools, and CLI `health check` envelopes include an additive
+top-level `manifest` object when the response resolved a manifest scope:
 
 ```json
 {
@@ -43,6 +44,14 @@ envelopes include an additive top-level `manifest` object:
 served the call, and `storage_instance_id` is the storage instance backing the
 scope. Scope-resolution errors carry the requested id and the available ids in
 `details` instead of a resolved `manifest` block.
+
+Process-level tools are not backed by a manifest scope and omit the top-level
+`manifest` block. This includes `list_manifests`, eval/trace validation and
+report helpers, configuration inspection/validation, and storage-admin tools.
+`health` includes `manifest` only while a loaded manifest handle is active and
+omits it when no manifest is resident (for example a failed or never-loaded
+scope). `list_manifests` reports scope identities in its `data.scopes` entries
+instead of a top-level `manifest` block.
 
 ## Success Response
 

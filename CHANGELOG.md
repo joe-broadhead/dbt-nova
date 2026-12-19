@@ -14,13 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`/mcp/<surface>` plus `/mcp` for the default surface), with isolated MCP
   sessions and per-surface tool profiles.
 - Added the additive top-level `manifest` identity block
-  (`manifest_id`, `surface`, `storage_instance_id`) to MCP data-tool responses
-  and CLI `tool call` / `health check` envelopes.
+  (`manifest_id`, `surface`, `storage_instance_id`) to manifest-backed MCP
+  data-tool responses and CLI `tool call` / `health check` envelopes.
 - Added an opt-in `nova.deploy.yaml` (`nova.deploy/v1`) deployment contract
   with manifest scopes, stable `manifest_id` values, per-scope SQL limits and
   provider selection, lazy multi-scope residency with LRU eviction, and
   surface scope grants, plus a `list_manifests` discovery tool. Legacy env-only
   mode remains a single `default` scope.
+- Hardened deployment scopes and surfaces: `config validate` now reports
+  deployment-file and invalid-scope failures with a non-zero exit, unknown
+  scope SQL providers are rejected at validation time, process-level tools no
+  longer require a loaded manifest scope, CLI `manifest_id` selection matches
+  MCP selector support and blank-id handling, CLI `list_manifests` matches the
+  MCP payload shape, restricted surfaces redact manifest paths from scope
+  errors, and the hosted `/mcp` alias shares its default surface session
+  manager while accepting `/mcp/`.
 - Added strict recipe parameter mode (`DBT_NOVA_RECIPE_STRICT_PARAMS`, enabled
   by hosted presets) that forbids raw placeholder types and runtime type
   overrides, prefers SQL bind parameters where supported, and escapes placeholders
