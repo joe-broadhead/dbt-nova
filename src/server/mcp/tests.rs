@@ -1394,3 +1394,159 @@ async fn search_concurrency_rejects_indicator_inventory_when_limit_is_saturated(
 
     drop(first_permit);
 }
+
+#[test]
+fn manifest_selector_schema_matches_supported_tool_catalog() {
+    let router = DbtNovaServer::tool_router();
+    for (name, route) in &router.map {
+        let schema_has_selector = route
+            .attr
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.as_object())
+            .is_some_and(|properties| properties.contains_key("manifest_id"));
+        assert_eq!(
+            schema_has_selector,
+            crate::params::tool_supports_manifest_selection(name.as_ref()),
+            "manifest selector schema mismatch for tool '{name}'"
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_tools_succeed_and_restricted_views_redact_when_default_scope_fails() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let missing_manifest = temp_dir.path().join("secret-parent/missing-manifest.json");
+    let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+    std::fs::write(
+        &deploy_path,
+        format!(
+            "schema: nova.deploy/v1\ndefault_scope: default\nscopes:\n  - manifest_id: default\n    manifest:\n      path: {}\n    storage:\n      instance_id: failed-default\n      dir: {}\n",
+            missing_manifest.display(),
+            temp_dir.path().join("default-storage").display()
+        ),
+    )
+    .expect("write deploy file");
+    let base = crate::config::DbtNovaConfig {
+        deploy_file: deploy_path.display().to_string(),
+        manifest_path: String::new(),
+        search: crate::config::SearchConfig {
+            enable_vector_search: false,
+            enable_sparse_search: false,
+            enable_reranker: false,
+            ..crate::config::SearchConfig::default()
+        },
+        ..crate::config::DbtNovaConfig::default()
+    };
+    let plan = crate::deploy::DeployPlan::load(&deploy_path, &base, None).expect("plan");
+    let scopes = Arc::new(ScopeManager::from_plan(plan));
+    let surface = Arc::new(crate::deploy::SurfacePolicy {
+        name: "hosted".to_string(),
+        scopes: crate::deploy::SurfaceScopes::Ids(vec!["default".to_string()]),
+        default_manifest_id: "default".to_string(),
+        tool_profile: None,
+    });
+    let handle = scopes
+        .preload_for_surface(&surface, None)
+        .await
+        .expect("preload starts");
+    assert!(
+        handle.wait_ready().await.is_err(),
+        "missing manifest must fail"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let exposed_tools = MCP_TOOL_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    let server =
+        DbtNovaServer::new_with_scopes(Arc::clone(&scopes), Arc::clone(&surface), &exposed_tools);
+
+    let show_config = tool_response_json(
+        server
+            .show_config(Parameters(ConfigShowParams::default()))
+            .await,
+    );
+    assert_eq!(show_config["success"], serde_json::json!(true));
+    assert!(show_config.get("manifest").is_none());
+
+    let validate_config = tool_response_json(
+        server
+            .validate_config(Parameters(ConfigValidateParams::default()))
+            .await,
+    );
+    assert_eq!(validate_config["success"], serde_json::json!(true));
+    assert!(validate_config.get("manifest").is_none());
+
+    let root = std::env::current_dir()
+        .expect("cwd")
+        .canonicalize()
+        .expect("canonical cwd");
+    let project_dir = TempDir::new_in(&root).expect("temp project");
+    let project_relative = project_dir
+        .path()
+        .strip_prefix(&root)
+        .expect("relative temp project")
+        .display()
+        .to_string();
+    let models_dir = project_dir.path().join("models");
+    std::fs::create_dir_all(&models_dir).expect("models dir");
+    std::fs::write(
+        models_dir.join("orders.yml"),
+        r"
+version: 2
+models:
+  - name: fct_orders
+    meta:
+      nova:
+        canonical: true
+",
+    )
+    .expect("fixture");
+    let validate_nova_meta = tool_response_json(
+        server
+            .validate_nova_meta(Parameters(ValidateNovaMetaParams {
+                project_dir: Some(project_relative),
+                paths: vec!["models/orders.yml".to_string()],
+                ..ValidateNovaMetaParams::default()
+            }))
+            .await,
+    );
+    assert_eq!(validate_nova_meta["success"], serde_json::json!(true));
+    assert!(validate_nova_meta.get("manifest").is_none());
+
+    let inspect_storage = tool_response_json(
+        server
+            .inspect_storage(Parameters(StorageInspectParams::default()))
+            .await,
+    );
+    assert_eq!(inspect_storage["success"], serde_json::json!(true));
+    assert!(inspect_storage.get("manifest").is_none());
+
+    let list_manifests = tool_response_json(server.list_manifests().await);
+    assert_eq!(list_manifests["success"], serde_json::json!(true));
+    assert!(list_manifests.get("manifest").is_none());
+    let scopes_payload = list_manifests["data"]["scopes"]
+        .as_array()
+        .expect("scopes array");
+    assert_eq!(scopes_payload.len(), 1);
+    let view = &scopes_payload[0];
+    assert_eq!(view["status"], serde_json::json!("failed"));
+    assert_eq!(view["source_hint"], serde_json::json!("file"));
+    assert!(view["last_error"].is_string());
+    let serialized = serde_json::to_string(&list_manifests).expect("serialize");
+    assert!(
+        !serialized.contains("secret-parent")
+            && !serialized.contains("missing-manifest.json")
+            && !serialized.contains(&temp_dir.path().display().to_string()),
+        "restricted list_manifests leaked manifest path: {serialized}"
+    );
+
+    let health = tool_response_json(server.health().await);
+    assert_eq!(health["data"]["status"], serde_json::json!("failed"));
+    assert!(
+        health.get("manifest").is_none(),
+        "health without an active manifest handle must omit identity: {health}"
+    );
+}

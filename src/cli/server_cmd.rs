@@ -425,6 +425,7 @@ async fn serve_streamable_http(
 
     let base_path = settings.path.trim_end_matches('/').to_string();
     let mut app = base_app;
+    let mut default_surface_service = None;
     for (surface, server) in surfaces {
         let path = if base_path.is_empty() {
             format!("/{}", surface.name)
@@ -436,14 +437,21 @@ async fn serve_streamable_http(
             path = %path,
             "hosted MCP surface mounted"
         );
-        app = app.nest_service(&path, make_service(server));
+        let service = make_service(server);
+        if surface.name == default_surface {
+            default_surface_service = Some(service.clone());
+        }
+        app = app.nest_service(&path, service);
     }
 
-    let default_service = make_service(default_server);
+    // The bare alias and `/mcp/<default_surface>` serve the same surface, so
+    // they share one session manager. Other surfaces keep their own manager.
+    let default_service = default_surface_service.unwrap_or_else(|| make_service(default_server));
     app = if base_path.is_empty() {
         app.fallback_service(default_service)
     } else {
-        app.route_service(&base_path, default_service)
+        app.route_service(&base_path, default_service.clone())
+            .route_service(&format!("{base_path}/"), default_service)
     };
     let app = if settings.max_body_bytes > 0 {
         app.layer(RequestBodyLimitLayer::new(settings.max_body_bytes))
@@ -1215,7 +1223,7 @@ mod tests {
             }
         });
 
-        for path in ["/mcp", "/mcp/local", "/mcp/hosted"] {
+        for path in ["/mcp", "/mcp/", "/mcp/local", "/mcp/local/", "/mcp/hosted"] {
             let response = client
                 .post(format!("http://127.0.0.1:{port}{path}"))
                 .header("Content-Type", "application/json")
@@ -1569,5 +1577,222 @@ mod tests {
 
         assert!(error.to_string().contains("DBT_NOVA_TOOL_ALLOWLIST"));
         assert!(error.to_string().contains("unknown_tool"));
+    }
+
+    fn write_http_surface_deploy(temp_dir: &TempDir) -> String {
+        let manifest_path = fixture_manifest_path_string();
+        let deploy_path = temp_dir.path().join("nova.deploy.yaml");
+        std::fs::write(
+            &deploy_path,
+            format!(
+                "schema: nova.deploy/v1\ndefault_scope: dev\ndefault_surface: local\nscopes:\n  - manifest_id: dev\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: http-dev\n      dir: {}\n  - manifest_id: prod\n    manifest:\n      path: {manifest_path}\n    storage:\n      instance_id: http-prod\n      dir: {}\nsurfaces:\n  - name: local\n    scopes: [\"*\"]\n    tool_profile: all\n  - name: hosted\n    scopes: [prod]\n    default_scope: prod\n    tool_profile: agent\n",
+                temp_dir.path().join("dev-storage").display(),
+                temp_dir.path().join("prod-storage").display()
+            ),
+        )
+        .expect("write deploy file");
+        deploy_path.display().to_string()
+    }
+
+    fn parse_mcp_http_body(body: &str) -> Value {
+        for line in body.lines() {
+            let line = line.trim();
+            if let Some(data) = line.strip_prefix("data:")
+                && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+                && value.get("jsonrpc").is_some()
+            {
+                return value;
+            }
+        }
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    async fn http_mcp_post(
+        client: &Client,
+        url: &str,
+        session_id: Option<&str>,
+        payload: Value,
+    ) -> (reqwest::StatusCode, Option<String>, Value) {
+        let mut request = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&payload);
+        if let Some(session_id) = session_id {
+            request = request.header("Mcp-Session-Id", session_id);
+        }
+        let response = request.send().await.expect("MCP HTTP request");
+        let status = response.status();
+        let session = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string);
+        let body = response.text().await.expect("MCP HTTP body");
+        (status, session, parse_mcp_http_body(&body))
+    }
+
+    async fn http_initialize_session(client: &Client, url: &str) -> String {
+        let (status, session, body) = http_mcp_post(
+            client,
+            url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "surface-test", "version": "1.0"}
+                }
+            }),
+        )
+        .await;
+        assert!(status.is_success(), "initialize failed: {body}");
+        let session = session.expect("initialize must return Mcp-Session-Id");
+        let (status, _, _) = http_mcp_post(
+            client,
+            url,
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {}
+            }),
+        )
+        .await;
+        assert!(status.is_success(), "initialized notification failed");
+        session
+    }
+
+    async fn http_list_tools(
+        client: &Client,
+        url: &str,
+        session: &str,
+    ) -> (reqwest::StatusCode, Value) {
+        let (status, _, body) = http_mcp_post(
+            client,
+            url,
+            Some(session),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+        (status, body)
+    }
+
+    fn tool_names(body: &Value) -> Vec<String> {
+        body["result"]["tools"]
+            .as_array()
+            .expect("tools/list result.tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(ToString::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn http_transport_shares_session_manager_between_alias_and_default_surface() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let deploy_file = write_http_surface_deploy(&temp_dir);
+        let port = next_test_port().await;
+        let shutdown = CancellationToken::new();
+        let mut config = http_test_config(&temp_dir, String::new(), port);
+        config.deploy_file = deploy_file;
+        config.manifest_id = "dev".to_string();
+
+        let server_task = tokio::spawn(start_with_config_and_shutdown(config, shutdown.clone()));
+        let client = Client::new();
+        wait_for_http_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/readyz"),
+            reqwest::StatusCode::OK,
+            Some("ready"),
+        )
+        .await;
+
+        let session =
+            http_initialize_session(&client, &format!("http://127.0.0.1:{port}/mcp")).await;
+        let (status, body) = http_list_tools(
+            &client,
+            &format!("http://127.0.0.1:{port}/mcp/local"),
+            &session,
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "default surface alias session failed: {body}"
+        );
+        assert!(tool_names(&body).contains(&"search".to_string()));
+
+        let (status, _) = http_list_tools(
+            &client,
+            &format!("http://127.0.0.1:{port}/mcp/hosted"),
+            &session,
+        )
+        .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NOT_FOUND,
+            "hosted surface must keep a separate session manager"
+        );
+
+        shutdown.cancel();
+        let join_result = server_task.await.expect("server task");
+        assert!(join_result.is_ok(), "{join_result:?}");
+    }
+
+    #[tokio::test]
+    async fn http_surface_tool_profiles_intersect_process_profile() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let deploy_file = write_http_surface_deploy(&temp_dir);
+        let port = next_test_port().await;
+        let shutdown = CancellationToken::new();
+        let mut config = http_test_config(&temp_dir, String::new(), port);
+        config.deploy_file = deploy_file;
+        config.manifest_id = "dev".to_string();
+        config.tool_profile = "all".to_string();
+
+        let server_task = tokio::spawn(start_with_config_and_shutdown(config, shutdown.clone()));
+        let client = Client::new();
+        wait_for_http_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/readyz"),
+            reqwest::StatusCode::OK,
+            Some("ready"),
+        )
+        .await;
+
+        let local_session =
+            http_initialize_session(&client, &format!("http://127.0.0.1:{port}/mcp/local")).await;
+        let (status, body) = http_list_tools(
+            &client,
+            &format!("http://127.0.0.1:{port}/mcp/local"),
+            &local_session,
+        )
+        .await;
+        assert!(status.is_success(), "{body}");
+        assert!(tool_names(&body).contains(&"execute_sql".to_string()));
+
+        let hosted_session =
+            http_initialize_session(&client, &format!("http://127.0.0.1:{port}/mcp/hosted")).await;
+        let (status, body) = http_list_tools(
+            &client,
+            &format!("http://127.0.0.1:{port}/mcp/hosted"),
+            &hosted_session,
+        )
+        .await;
+        assert!(status.is_success(), "{body}");
+        let hosted_names = tool_names(&body);
+        assert!(hosted_names.contains(&"search".to_string()));
+        assert!(!hosted_names.contains(&"execute_sql".to_string()));
+
+        shutdown.cancel();
+        let join_result = server_task.await.expect("server task");
+        assert!(join_result.is_ok(), "{join_result:?}");
     }
 }

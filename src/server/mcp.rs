@@ -366,6 +366,97 @@ impl DbtNovaServer {
         Self::log_tool_call(tool, duration_ms, success, request_id.as_deref());
         if success { Ok(out) } else { Err(out) }
     }
+
+    /// Run a process-level tool without acquiring or loading a manifest scope.
+    ///
+    /// Process-level tools use the process runtime config and never attach
+    /// manifest identity, so a missing or failed default manifest does not
+    /// block them.
+    async fn handle_process_async<F, Fut>(
+        &self,
+        tool: &'static str,
+        persona: Option<&str>,
+        f: F,
+    ) -> ToolCallResponse
+    where
+        F: FnOnce(DbtNovaConfig) -> Fut,
+        Fut: Future<Output = Result<serde_json::Value, DbtNovaError>>,
+    {
+        let start = Instant::now();
+        let mut success = false;
+        let config = match self.scopes.process_config().await {
+            Ok(config) => config,
+            Err(err) => {
+                let out = Self::error_response(&err);
+                let duration_ms = elapsed_ms_to_u64(start.elapsed());
+                let parsed_trace_response = serde_json::from_str::<serde_json::Value>(&out).ok();
+                let request_id = current_request_id();
+                crate::utils::tool_trace::record_tool_call_with_request_id(
+                    "mcp",
+                    tool,
+                    None,
+                    parsed_trace_response.as_ref(),
+                    success,
+                    duration_ms,
+                    request_id.as_deref(),
+                );
+                self.record_metrics(tool, persona, duration_ms, success);
+                Self::log_tool_call(tool, duration_ms, success, request_id.as_deref());
+                return Err(out);
+            }
+        };
+
+        if !self.check_rate_limit(tool, &config) {
+            let out = Self::serialize_unbudgeted_value(serde_json::json!({
+                "success": false,
+                "error": format!("Rate limit exceeded for tool '{}'", tool),
+                "error_code": "RATE_LIMITED",
+            }));
+            let duration_ms = elapsed_ms_to_u64(start.elapsed());
+            let parsed_trace_response = serde_json::from_str::<serde_json::Value>(&out).ok();
+            let request_id = current_request_id();
+            crate::utils::tool_trace::record_tool_call_with_request_id(
+                "mcp",
+                tool,
+                None,
+                parsed_trace_response.as_ref(),
+                success,
+                duration_ms,
+                request_id.as_deref(),
+            );
+            self.record_metrics(tool, persona, duration_ms, success);
+            Self::log_tool_call(tool, duration_ms, success, request_id.as_deref());
+            return Err(out);
+        }
+
+        let out = match f(config.clone()).await {
+            Ok(value) => {
+                match Self::serialize_budgeted_value_with_identity(value, &config, None, None) {
+                    Ok(out) => {
+                        success = true;
+                        out
+                    }
+                    Err(error) => Self::serialization_error_response(&error),
+                }
+            }
+            Err(error) => Self::error_response(&error),
+        };
+        let duration_ms = elapsed_ms_to_u64(start.elapsed());
+        let parsed_trace_response = serde_json::from_str::<serde_json::Value>(&out).ok();
+        let request_id = current_request_id();
+        crate::utils::tool_trace::record_tool_call_with_request_id(
+            "mcp",
+            tool,
+            None,
+            parsed_trace_response.as_ref(),
+            success,
+            duration_ms,
+            request_id.as_deref(),
+        );
+        self.record_metrics(tool, persona, duration_ms, success);
+        Self::log_tool_call(tool, duration_ms, success, request_id.as_deref());
+        if success { Ok(out) } else { Err(out) }
+    }
 }
 
 mod response_budget;
@@ -1179,7 +1270,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<ValidateNovaMetaParams>,
     ) -> ToolCallResponse {
-        self.handle_async("validate_nova_meta", None, None, |_searcher| async move {
+        self.handle_process_async("validate_nova_meta", None, |_config| async move {
             build_nova_meta_tool_response(&params.0)
         })
         .await
@@ -1195,7 +1286,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<ValidateEvalSuiteParams>,
     ) -> ToolCallResponse {
-        self.handle_async("validate_eval_suite", None, None, |_searcher| async move {
+        self.handle_process_async("validate_eval_suite", None, |_config| async move {
             build_eval_validate_tool_response(&params.0)
         })
         .await
@@ -1208,7 +1299,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn get_eval_gate(&self, params: Parameters<GetEvalGateParams>) -> ToolCallResponse {
-        self.handle_async("get_eval_gate", None, None, |_searcher| async move {
+        self.handle_process_async("get_eval_gate", None, |_config| async move {
             build_eval_gate_tool_response(&params.0)
         })
         .await
@@ -1221,7 +1312,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn get_eval_history(&self, params: Parameters<GetEvalHistoryParams>) -> ToolCallResponse {
-        self.handle_async("get_eval_history", None, None, |_searcher| async move {
+        self.handle_process_async("get_eval_history", None, |_config| async move {
             build_eval_history_tool_response(&params.0)
         })
         .await
@@ -1237,7 +1328,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<CompareEvalRunsParams>,
     ) -> ToolCallResponse {
-        self.handle_async("compare_eval_runs", None, None, |_searcher| async move {
+        self.handle_process_async("compare_eval_runs", None, |_config| async move {
             build_eval_compare_tool_response(&params.0)
         })
         .await
@@ -1267,7 +1358,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn init_eval_suite(&self, params: Parameters<InitEvalSuiteParams>) -> ToolCallResponse {
-        self.handle_async("init_eval_suite", None, None, |_searcher| async move {
+        self.handle_process_async("init_eval_suite", None, |_config| async move {
             build_eval_init_tool_response(&params.0)
         })
         .await
@@ -1280,7 +1371,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn run_agent_eval(&self, params: Parameters<RunAgentEvalParams>) -> ToolCallResponse {
-        self.handle_async("run_agent_eval", None, None, |_searcher| async move {
+        self.handle_process_async("run_agent_eval", None, |_config| async move {
             build_agent_eval_tool_response(&params.0).await
         })
         .await
@@ -1293,7 +1384,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn inspect_tool_trace(&self, params: Parameters<TraceInspectParams>) -> ToolCallResponse {
-        self.handle_async("inspect_tool_trace", None, None, |_searcher| async move {
+        self.handle_process_async("inspect_tool_trace", None, |_config| async move {
             build_trace_inspect_tool_response(&params.0)
         })
         .await
@@ -1309,7 +1400,7 @@ impl DbtNovaServer {
         &self,
         params: Parameters<TraceSummarizeParams>,
     ) -> ToolCallResponse {
-        self.handle_async("summarize_tool_trace", None, None, |_searcher| async move {
+        self.handle_process_async("summarize_tool_trace", None, |_config| async move {
             build_trace_summarize_tool_response(&params.0)
         })
         .await
@@ -1322,7 +1413,7 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn redact_tool_trace(&self, params: Parameters<TraceRedactParams>) -> ToolCallResponse {
-        self.handle_async("redact_tool_trace", None, None, |_searcher| async move {
+        self.handle_process_async("redact_tool_trace", None, |_config| async move {
             build_trace_redact_tool_response(&params.0)
         })
         .await
@@ -1374,29 +1465,30 @@ impl DbtNovaServer {
     async fn list_manifests(&self) -> ToolCallResponse {
         let start = Instant::now();
         let mut scopes = self.scopes.views().await;
-        if !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All) {
+        let restricted = !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All);
+        if restricted {
             let allowed = self
                 .surface
                 .allowed_manifest_ids(&self.scopes.manifest_ids());
             scopes.retain(|view| allowed.iter().any(|id| id == &view.manifest_id));
             for view in &mut scopes {
-                view.source_hint.clone_from(&view.source_kind);
+                view.redact_for_restricted_surface();
             }
         }
-        let restricted = !matches!(self.surface.scopes, crate::deploy::SurfaceScopes::All);
         let process_default = if restricted {
             None
         } else {
             Some(self.scopes.default_manifest_id())
         };
-        let payload = serde_json::json!({
-            "surface": self.surface.name,
-            "deployment_contract": self.scopes.is_deploy_controlled(),
-            "default_manifest_id": self.surface.default_manifest_id,
-            "process_default_manifest_id": process_default,
-            "scope_stats": self.scopes.stats().await,
-            "scopes": scopes,
-        });
+        let stats = self.scopes.stats().await;
+        let payload = crate::scope::list_manifests_payload(
+            &self.surface.name,
+            self.scopes.is_deploy_controlled(),
+            &self.surface.default_manifest_id,
+            process_default,
+            &stats,
+            &scopes,
+        );
         let out = match serde_json::to_value(SuccessResponse::new(payload, 1)) {
             Ok(response) => Ok(Self::serialize_unbudgeted_value(response)),
             Err(err) => Err(Self::serialization_error_response(&err)),
@@ -1599,8 +1691,8 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn show_config(&self, params: Parameters<ConfigShowParams>) -> ToolCallResponse {
-        self.handle_async("show_config", None, None, |searcher| async move {
-            build_config_show_tool_response(searcher.config(), &params.0)
+        self.handle_process_async("show_config", None, |config| async move {
+            build_config_show_tool_response(&config, &params.0)
         })
         .await
     }
@@ -1612,8 +1704,8 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn validate_config(&self, params: Parameters<ConfigValidateParams>) -> ToolCallResponse {
-        self.handle_async("validate_config", None, None, |searcher| async move {
-            build_config_validate_tool_response(searcher.config(), &params.0)
+        self.handle_process_async("validate_config", None, |config| async move {
+            build_config_validate_tool_response(&config, &params.0)
         })
         .await
     }
@@ -1625,8 +1717,8 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn inspect_storage(&self, params: Parameters<StorageInspectParams>) -> ToolCallResponse {
-        self.handle_async("inspect_storage", None, None, |searcher| async move {
-            build_storage_inspect_tool_response(searcher.config(), &params.0)
+        self.handle_process_async("inspect_storage", None, |config| async move {
+            build_storage_inspect_tool_response(&config, &params.0)
         })
         .await
     }
@@ -1638,8 +1730,8 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn prune_storage(&self, params: Parameters<StoragePruneParams>) -> ToolCallResponse {
-        self.handle_async("prune_storage", None, None, |searcher| async move {
-            build_storage_prune_tool_response(searcher.config(), &params.0)
+        self.handle_process_async("prune_storage", None, |config| async move {
+            build_storage_prune_tool_response(&config, &params.0)
         })
         .await
     }
@@ -1651,8 +1743,8 @@ impl DbtNovaServer {
     )]
     #[instrument(level = "info", skip(self, params))]
     async fn cleanup_storage(&self, params: Parameters<StorageCleanupParams>) -> ToolCallResponse {
-        self.handle_async("cleanup_storage", None, None, |searcher| async move {
-            build_storage_cleanup_tool_response(searcher.config(), &params.0)
+        self.handle_process_async("cleanup_storage", None, |config| async move {
+            build_storage_cleanup_tool_response(&config, &params.0)
         })
         .await
     }
