@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a read-only PostgreSQL warehouse provider (`DBT_NOVA_SQL_PROVIDER=postgres`)
   enforcing `SET TRANSACTION READ ONLY`, `statement_timeout`, and existing
   row/byte caps for `S2` analytical deployments.
+- Hardened `execute_sql` and `run_recipe` with a typed read-only statement
+  policy that rejects `EXPLAIN ANALYZE`/`EXPLAIN ESTIMATE`, locking reads,
+  `SELECT INTO`, and provider-specific external-access or system functions
+  (DuckDB file/query scans, Databricks `READ_FILES`/network/secret functions,
+  BigQuery `EXTERNAL_QUERY`, Snowflake `SYSTEM$*`/stage functions, and
+  PostgreSQL file/dblink functions) before any provider is called.
 - Hardened the dependency supply chain by updating OpenSSL, Rand, Tar, Rkyv,
   JSON Web Token handling, Tantivy/LRU, the Google Cloud Storage SDK, and the
   documentation toolchain, and removed advisory exemptions made obsolete by

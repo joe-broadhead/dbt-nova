@@ -89,3 +89,60 @@ fn test_sql_validation_blocks_dangerous() {
         );
     }
 }
+
+#[test]
+fn test_sql_validation_blocks_statement_shape_bypasses() {
+    let cases = [
+        (
+            "EXPLAIN ANALYZE SELECT * FROM orders",
+            "generic",
+            "EXPLAIN ANALYZE",
+        ),
+        (
+            "WITH x AS (SELECT * FROM orders FOR UPDATE) SELECT * FROM x",
+            "generic",
+            "Locking reads",
+        ),
+    ];
+
+    for (statement, provider, expected) in cases {
+        let error = validate_sql_statement_for_provider(statement, provider)
+            .expect_err("bypass statement should be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(expected) || message.contains("Invalid SQL syntax"),
+            "unexpected denial for {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn test_sql_validation_blocks_provider_execution_functions() {
+    let cases = [
+        (
+            "SELECT * FROM read_files('/tmp/orders.csv')",
+            "databricks",
+            "external access",
+        ),
+        (
+            "SELECT * FROM external_query('connection', 'select 1')",
+            "bigquery",
+            "external access",
+        ),
+        (
+            "SELECT SYSTEM$CANCEL_ALL_QUERIES('query-id')",
+            "snowflake",
+            "system function",
+        ),
+    ];
+
+    for (statement, provider, expected) in cases {
+        let error = validate_sql_statement_for_provider(statement, provider)
+            .expect_err("provider function should be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(expected) || message.contains("Invalid SQL syntax"),
+            "unexpected denial for {statement}: {message}"
+        );
+    }
+}
