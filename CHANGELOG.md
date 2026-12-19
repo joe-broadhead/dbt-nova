@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added strict recipe parameter mode (`DBT_NOVA_RECIPE_STRICT_PARAMS`, enabled
+  by hosted presets) that forbids raw placeholder types and runtime type
+  overrides, prefers SQL bind parameters where supported, and escapes placeholders
+  using dialect-aware string rules.
+- Added `manifest_sha256`, executed `analysis_ids`, and `sql_hash` provenance to
+  every `run_recipe` response, and formalised typed `meta.nova.recipe`
+  `parameters` and `output_columns` in `schemas/nova/v0.json`.
+- Added clean DuckDB pool eviction on manifest reload and atomic database file
+  swaps so local `S1` deployments do not hit file-lock errors.
+- Added a read-only PostgreSQL warehouse provider (`DBT_NOVA_SQL_PROVIDER=postgres`)
+  enforcing `SET TRANSACTION READ ONLY`, `statement_timeout`, and existing
+  row/byte caps for `S2` analytical deployments.
 - Hardened the dependency supply chain by updating OpenSSL, Rand, Tar, Rkyv,
   JSON Web Token handling, Tantivy/LRU, the Google Cloud Storage SDK, and the
   documentation toolchain, and removed advisory exemptions made obsolete by

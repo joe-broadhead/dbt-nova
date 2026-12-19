@@ -150,9 +150,10 @@ score → identify gaps → fix meta → re‑score.
 
 ## Validation
 
-The schema is versioned in `schemas/nova/v0.json`. Use
-`dbt-nova audit nova-meta` to validate `meta.nova` blocks in CI or during
-review. MCP clients can request the same report data with
+The schema is versioned in `schemas/nova/v0.json`. It includes governance,
+semantic, search, and formalised `recipe` metadata (`parameters` with typed
+coercion hints and `output_columns`). Use `dbt-nova audit nova-meta` to
+validate `meta.nova` blocks in CI or during review. MCP clients can request the same report data with
 `validate_nova_meta`.
 
 Project-wide validation:

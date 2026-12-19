@@ -11,6 +11,7 @@ use crate::params::ExecuteSqlParams;
 pub mod bigquery;
 pub mod databricks;
 pub mod duckdb;
+pub mod postgres;
 pub(crate) mod preflight;
 pub mod snowflake;
 
@@ -53,6 +54,7 @@ impl SqlProviderRegistry {
                 &bigquery::BIGQUERY_PROVIDER,
                 &duckdb::DUCKDB_PROVIDER,
                 &snowflake::SNOWFLAKE_PROVIDER,
+                &postgres::POSTGRES_PROVIDER,
             ],
         }
     }
@@ -163,6 +165,19 @@ mod tests {
             Err(err) => panic!("provider resolved: {err}"),
         };
         assert_eq!(provider.name(), "snowflake");
+    }
+
+    #[test]
+    fn postgres_sql_provider_resolves() {
+        let cfg = DbtNovaConfig {
+            sql_provider: "postgres".to_string(),
+            ..Default::default()
+        };
+        let provider = match resolve_sql_provider(&cfg) {
+            Ok(provider) => provider,
+            Err(err) => panic!("provider resolved: {err}"),
+        };
+        assert_eq!(provider.name(), "postgres");
     }
 
     #[test]

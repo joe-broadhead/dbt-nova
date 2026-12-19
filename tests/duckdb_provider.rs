@@ -8,6 +8,7 @@ use dbt_nova::warehouse::SqlProvider;
 use dbt_nova::warehouse::duckdb::DUCKDB_PROVIDER;
 use dbt_nova::{DbtNovaConfig, ManifestSearch};
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 #[path = "support/config.rs"]
@@ -158,6 +159,13 @@ impl Deref for ToolSearchEnv {
 }
 
 fn create_duckdb_searcher_for_fixture(fixture_name: &str) -> ToolSearchEnv {
+    create_duckdb_searcher_for_fixture_with_strict(fixture_name, false)
+}
+
+fn create_duckdb_searcher_for_fixture_with_strict(
+    fixture_name: &str,
+    strict: bool,
+) -> ToolSearchEnv {
     let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
@@ -173,6 +181,7 @@ fn create_duckdb_searcher_for_fixture(fixture_name: &str) -> ToolSearchEnv {
         manifest_path: manifest_path.to_string_lossy().to_string(),
         search: support_config::test_search_config(),
         sql_provider: "duckdb".to_string(),
+        recipe_strict_params: strict,
         ..Default::default()
     };
     support_config::apply_test_storage(&mut cfg, &guard);
@@ -561,5 +570,96 @@ fn run_recipe_executes_with_duckdb_provider_without_special_handling() {
             .iter()
             .all(|step| step.get("status").and_then(JsonValue::as_str) == Some("ok")),
         "all recipe steps should succeed: {steps:?}"
+    );
+
+    let fixture_bytes = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("recipes_by_analysis.json"),
+    )
+    .expect("read recipe fixture");
+    let expected_sha = format!("{:x}", Sha256::digest(&fixture_bytes));
+    assert_eq!(payload["data"]["manifest_sha256"], json!(expected_sha));
+    assert_eq!(
+        payload["data"]["analysis_ids"],
+        json!([
+            "analysis.test.analysis__weekly_headline__01",
+            "analysis.test.analysis__weekly_channel_mix__02"
+        ])
+    );
+    let sql_hash = payload["data"]["sql_hash"]
+        .as_str()
+        .expect("sql_hash should be present");
+    assert_eq!(sql_hash.len(), 64);
+    assert!(sql_hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+}
+
+#[test]
+fn run_recipe_strict_mode_rejects_runtime_overrides_and_uses_binds() {
+    let _env_lock = lock_env();
+    let (_temp_dir, db_path) = create_fixture_database();
+    let _env_guard = configure_duckdb_env(Some(&db_path), None);
+    let searcher = create_duckdb_searcher_for_fixture_with_strict("recipes_by_analysis.json", true);
+
+    let mut parameters = HashMap::new();
+    parameters.insert("COUNTRY_CODE".to_string(), json!("GB"));
+    let mut placeholder_types = HashMap::new();
+    placeholder_types.insert("COUNTRY_CODE".to_string(), "raw".to_string());
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let rejected = runtime
+        .block_on(searcher.run_recipe(&RunRecipeParams {
+            recipe_id: "marketplace/weekly_report".to_string(),
+            query_names: vec![],
+            query_indexes: vec![],
+            stop_on_failure: true,
+            include_sql: false,
+            row_limit: Some(10),
+            byte_limit: None,
+            max_poll_seconds: None,
+            poll_interval_ms: None,
+            wait_timeout_s: None,
+            parameters: Some(parameters.clone()),
+            placeholder_types: Some(placeholder_types),
+            sql_parameter_types: None,
+            parameter_types: None,
+            fetch_all_chunks: None,
+            max_chunks: None,
+        }))
+        .expect_err("strict mode should reject placeholder overrides");
+    assert!(rejected.to_string().contains("Strict recipe mode"));
+    assert!(rejected.to_string().contains("placeholder_types"));
+
+    let payload = runtime
+        .block_on(searcher.run_recipe(&RunRecipeParams {
+            recipe_id: "marketplace/weekly_report".to_string(),
+            query_names: vec![],
+            query_indexes: vec![],
+            stop_on_failure: true,
+            include_sql: false,
+            row_limit: Some(10),
+            byte_limit: None,
+            max_poll_seconds: None,
+            poll_interval_ms: None,
+            wait_timeout_s: None,
+            parameters: Some(parameters),
+            placeholder_types: None,
+            sql_parameter_types: None,
+            parameter_types: None,
+            fetch_all_chunks: None,
+            max_chunks: None,
+        }))
+        .expect("strict mode should execute with preferred bind parameters");
+    assert_eq!(payload["data"]["executed_queries"], json!(2));
+    assert_eq!(payload["data"]["failed_queries"], json!(0));
+    let steps = payload["data"]["steps"]
+        .as_array()
+        .expect("steps should be present");
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.get("status").and_then(JsonValue::as_str) == Some("ok")),
+        "strict bind execution should succeed: {steps:?}"
     );
 }

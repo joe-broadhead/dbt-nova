@@ -167,6 +167,13 @@ fn record_cache_miss() {
 }
 
 pub(crate) fn manifest_signature(path: &Path, source_uri: &str) -> Result<ManifestSignature> {
+    manifest_signature_with_sha256(path, source_uri).map(|(signature, _)| signature)
+}
+
+pub(crate) fn manifest_signature_with_sha256(
+    path: &Path,
+    source_uri: &str,
+) -> Result<(ManifestSignature, String)> {
     let meta = fs::metadata(path)?;
     let modified = meta
         .modified()
@@ -175,17 +182,20 @@ pub(crate) fn manifest_signature(path: &Path, source_uri: &str) -> Result<Manife
     let modified_ms = modified
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let content_hash = hash_file(path)?;
-    Ok(ManifestSignature {
-        path: path.to_string_lossy().to_string(),
-        len: meta.len(),
-        modified_ms,
-        content_hash,
-        prune_fingerprint: String::new(),
-        search_index_fingerprint: String::new(),
-        storage_format_version: STORAGE_FORMAT_VERSION.to_string(),
-        source_uri: source_uri.to_string(),
-    })
+    let (content_hash, content_sha256) = hash_file_with_sha256(path)?;
+    Ok((
+        ManifestSignature {
+            path: path.to_string_lossy().to_string(),
+            len: meta.len(),
+            modified_ms,
+            content_hash,
+            prune_fingerprint: String::new(),
+            search_index_fingerprint: String::new(),
+            storage_format_version: STORAGE_FORMAT_VERSION.to_string(),
+            source_uri: source_uri.to_string(),
+        },
+        content_sha256,
+    ))
 }
 
 /// Resolve and cache the manifest based on configuration and URI.
@@ -823,19 +833,28 @@ fn write_limited_reader_atomic<R: Read>(
     result
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+fn hash_file_with_sha256(path: &Path) -> Result<(String, String)> {
+    use sha2::{Digest, Sha256};
     let file = fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
-    let mut hasher = blake3::Hasher::new();
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut sha256_hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
         let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         }
-        hasher.update(&buf[..read]);
+        blake3_hasher.update(&buf[..read]);
+        sha256_hasher.update(&buf[..read]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    let digest = sha256_hasher.finalize();
+    let mut sha256_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha256_hex, "{byte:02x}");
+    }
+    Ok((blake3_hasher.finalize().to_hex().to_string(), sha256_hex))
 }
 
 fn is_cache_fresh(meta: &CacheMeta, refresh_secs: u64) -> bool {

@@ -64,6 +64,7 @@ struct StoragePreparation {
     version_id: String,
     storage_dir: PathBuf,
     signature_path: PathBuf,
+    manifest_sha256: String,
     build_lock: Option<File>,
     artifact_consumer_status: JsonValue,
     bootstrap_status: JsonValue,
@@ -311,7 +312,7 @@ fn prepare_storage(
     let versions_root = instance_root.join("versions");
     fs::create_dir_all(&versions_root)?;
 
-    let mut signature = manifest_signature(
+    let (mut signature, manifest_sha256) = crate::manifest::source::manifest_signature_with_sha256(
         &manifest_resolution.local_path,
         &manifest_resolution.source_uri,
     )
@@ -363,6 +364,7 @@ fn prepare_storage(
         version_id: selected.version_id,
         storage_dir: selected.storage_dir,
         signature_path: selected.signature_path,
+        manifest_sha256,
         build_lock: selected.build_lock,
         artifact_consumer_status,
         bootstrap_status,
@@ -1095,6 +1097,7 @@ fn assemble_manifest_search(context: AssembleContext) -> ManifestSearch {
         lineage_cache_misses: AtomicU64::new(0),
         manifest_source_uri,
         manifest_hash: scoped_manifest_hash(&storage.signature),
+        manifest_sha256: storage.manifest_sha256,
         manifest_len: storage.signature.len,
         manifest_modified_ms: storage.signature.modified_ms,
         manifest_version: storage.version_id,

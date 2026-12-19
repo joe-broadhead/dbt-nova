@@ -86,6 +86,55 @@ named SQL bind parameters (for example `:bind_start_date`).
 
 Legacy `parameter_types` remains accepted as a fallback for both maps.
 
+String placeholder escaping is dialect-aware: providers that honour backslash
+escapes in string literals (`bigquery`, `databricks`, `snowflake`) escape
+backslashes in addition to quotes, and PostgreSQL-style providers (`postgres`,
+`duckdb`) escape backslashes inside `E'...'` escape strings. This prevents
+values from breaking out of their SQL string literal.
+
+### Strict recipe mode
+
+Enable `DBT_NOVA_RECIPE_STRICT_PARAMS=true` (enabled by default in the
+`hosted-discovery` and `hosted-sql-trusted` presets) to harden recipe
+execution:
+
+- raw SQL placeholder types (`raw`, `expression`, `sql`) are rejected, including
+  when declared in `meta.nova.recipe`;
+- runtime `placeholder_types` and legacy `parameter_types` overrides are
+  rejected; declare parameter types in `meta.nova.recipe` instead;
+- scalar placeholders are executed as SQL bind parameters where the provider
+  supports named binds (`duckdb`, `databricks`, `snowflake`, `postgres` use
+  `:NAME`; `bigquery` uses `@NAME`), while identifiers remain validated text
+  substitutions;
+- `sql_parameter_types` remains allowed for provider bind type hints.
+
+### Recipe metadata contract
+
+Recipe analysis nodes can declare typed parameters and output columns in
+`meta.nova.recipe` (also read from `config.meta.nova.recipe`):
+
+```json
+{
+  "meta": {
+    "nova": {
+      "recipe": {
+        "parameters": {
+          "COUNTRY_CODE": { "type": "string", "required": true },
+          "TOP_N": { "type": "number", "required": false, "default": 10 }
+        },
+        "output_columns": [
+          { "name": "country_code", "type": "string", "nullable": false }
+        ]
+      }
+    }
+  }
+}
+```
+
+`parameters` accepts an object map or an array of parameter objects, and
+`output_columns` is an array of typed column definitions with a required
+`name`. See `schemas/nova/v0.json` for the formal schema.
+
 If a resolved query contains placeholders and `parameters` are not supplied, `run_recipe`
 and `get_recipe(include_sql: true)` return a parameter error.
 
@@ -106,6 +155,13 @@ When parameters are partially supplied, responses include:
 
 `run_recipe` validates all selected queries before execution and returns
 structured preflight validation details (including `by_query`) on failure.
+
+Every `run_recipe` response also includes execution provenance:
+
+- `manifest_sha256`: SHA-256 content hash of the loaded manifest;
+- `analysis_ids`: manifest analysis unique IDs executed in query order;
+- `sql_hash`: SHA-256 of the executed SQL statements (statements joined by
+  newline when a recipe executes multiple queries).
 
 ## Weekly Country KPI Report Example
 

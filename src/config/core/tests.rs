@@ -145,6 +145,7 @@ fn runtime_presets_apply_conservative_metadata_bridge_postures() {
 
     let mut config = DbtNovaConfig::default();
     config.apply_runtime_preset(RuntimePreset::HostedDiscovery);
+    assert!(config.recipe_strict_params);
     assert_eq!(config.server_transport, ServerTransport::StreamableHttp);
     assert_eq!(config.tool_profile, "agent");
     assert!(
@@ -164,6 +165,7 @@ fn runtime_presets_apply_conservative_metadata_bridge_postures() {
 
     let mut config = DbtNovaConfig::default();
     config.apply_runtime_preset(RuntimePreset::HostedSqlTrusted);
+    assert!(config.recipe_strict_params);
     let denylist = config.parsed_tool_denylist();
     assert_eq!(config.server_transport, ServerTransport::StreamableHttp);
     assert_eq!(config.tool_profile, "analyst");
@@ -186,11 +188,27 @@ fn from_env_applies_preset_before_env_overrides() {
     );
 
     assert_eq!(config.runtime_preset, RuntimePreset::CiAudit);
+    assert!(!config.recipe_strict_params);
     assert!(config.search.enable_vector_search);
     assert!(config.search.enable_sparse_search);
     assert!(!config.search.enable_reranker);
     assert_eq!(config.tool_profile, "all");
     assert_eq!(config.parsed_tool_denylist().len(), 0);
+}
+
+#[test]
+fn from_env_reads_recipe_strict_params() {
+    let config = with_env_vars(
+        &[("DBT_NOVA_RECIPE_STRICT_PARAMS", Some("true"))],
+        DbtNovaConfig::from_env,
+    );
+    assert!(config.recipe_strict_params);
+
+    let config = with_env_vars(
+        &[("DBT_NOVA_RECIPE_STRICT_PARAMS", Some("false"))],
+        DbtNovaConfig::from_env,
+    );
+    assert!(!config.recipe_strict_params);
 }
 
 #[test]

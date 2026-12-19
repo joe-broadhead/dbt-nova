@@ -835,7 +835,12 @@ Optional:
 Queries are resolved from manifest analysis SQL (`compiled_code` preferred,
 `raw_code` fallback).
 
-Run result includes per-query status and optional SQL text.
+Run result includes per-query status, optional SQL text, and provenance:
+`manifest_sha256`, executed `analysis_ids`, and `sql_hash`. When
+`DBT_NOVA_RECIPE_STRICT_PARAMS=true` (enabled by hosted presets), raw
+placeholder types and runtime `placeholder_types`/`parameter_types` overrides
+are rejected and scalar placeholders prefer SQL bind parameters where supported.
+See [Analysis Recipes](../features/recipes.md#strict-recipe-mode).
 
 Run preflight validates selected queries before execution and returns structured
 validation details on failure:
@@ -1280,7 +1285,8 @@ Notes:
 - BigQuery provider is available via `DBT_NOVA_SQL_PROVIDER=bigquery` and supports named scalar parameters with optional `parameter_types`.
 - Snowflake provider is available via `DBT_NOVA_SQL_PROVIDER=snowflake`; named parameters are rewritten to SQL API positional binds and null values require explicit `parameter_types`.
 - DuckDB provider is available via `DBT_NOVA_SQL_PROVIDER=duckdb`; named parameters are supported, but `parameter_types` is not. Ad-hoc DuckDB file-scan functions in `execute_sql` text are rejected. Connection-level external access for trusted file-backed database objects is disabled unless `DBT_NOVA_DUCKDB_ALLOW_EXTERNAL_ACCESS=true` is paired with `DBT_NOVA_DUCKDB_FILE_SEARCH_PATH`.
-- DuckDB reuses pooled read-only connections per `(duckdb_path,file_search_path,external_access)` key (`DBT_NOVA_DUCKDB_POOL_MAX_SIZE`).
+- DuckDB reuses pooled read-only connections per `(duckdb_path,file_search_path,external_access)` key (`DBT_NOVA_DUCKDB_POOL_MAX_SIZE`). Pools are evicted on manifest reload and when the database file identity changes (atomic swap).
+- PostgreSQL provider is available via `DBT_NOVA_SQL_PROVIDER=postgres` using `DBT_NOVA_POSTGRES_URL` or component variables. Named `:parameter` binds are rewritten to positional binds, execution runs in a `SET TRANSACTION READ ONLY` transaction with `statement_timeout`, and row/byte caps are enforced.
 - DuckDB DATE, TIMESTAMP, and TIME result cells are serialized as ISO-style
   strings while `column_types` retains the provider type names.
 - Object-level preflight checks (`preflight_catalog`, `preflight_schema`, `preflight_relation`) require a non-empty probe result across providers; missing/inaccessible targets return `ok=false`.

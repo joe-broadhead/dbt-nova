@@ -695,6 +695,48 @@ models:
 }
 
 #[test]
+fn validate_nova_meta_accepts_typed_recipe_contract() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    write_fixture(
+        &temp_dir,
+        "models/orders.yml",
+        r"
+version: 2
+models:
+  - name: fct_orders
+    description: Orders mart
+    meta:
+      nova:
+        recipe:
+          parameters:
+            COUNTRY_CODE:
+              type: string
+              required: true
+              description: ISO country code
+            TOP_N:
+              type: number
+              required: false
+              default: 10
+          output_columns:
+            - name: country_code
+              type: string
+              nullable: false
+            - name: revenue
+              type: numeric
+        ",
+    );
+
+    let report = validate_nova_meta(&NovaMetaValidationOptions {
+        project_dir: temp_dir.path().to_path_buf(),
+        paths: Vec::new(),
+        selector: NovaMetaTargetSelector::default(),
+    });
+
+    assert_eq!(report.error_count, 0, "findings: {:?}", report.findings);
+    assert_eq!(report.target_count, 1);
+}
+
+#[test]
 fn validate_nova_meta_allows_explicit_path_inside_ignored_directory() {
     let temp_dir = TempDir::new().expect("temp dir");
     write_fixture(

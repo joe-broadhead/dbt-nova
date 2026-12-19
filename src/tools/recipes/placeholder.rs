@@ -8,6 +8,87 @@ pub(super) fn normalize_recipe_query_key(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
+/// SQL string escaping rules for the active warehouse provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SqlStringDialect {
+    /// Standard SQL string literals: quote escaping only (`''`).
+    Standard,
+    /// Dialects where backslash escapes are honoured in string literals.
+    BackslashEscape,
+    /// PostgreSQL-style string literals (PostgreSQL, DuckDB): standard by default,
+    /// backslash escapes in `E'...'`.
+    Postgres,
+}
+
+impl SqlStringDialect {
+    #[must_use]
+    pub(super) fn from_provider(provider: &str) -> Self {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "bigquery" | "databricks" | "snowflake" => Self::BackslashEscape,
+            "duckdb" | "postgres" | "postgresql" => Self::Postgres,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Preferred SQL bind marker syntax for the active warehouse provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlaceholderBindStyle {
+    /// Provider has no supported named bind parameter syntax.
+    None,
+    /// Named bind parameters use `:name` (`DuckDB`, `Snowflake`, `Databricks`, `PostgreSQL`).
+    Colon,
+    /// Named bind parameters use `@name` (`BigQuery`).
+    At,
+}
+
+impl PlaceholderBindStyle {
+    #[must_use]
+    pub(super) fn from_provider(provider: &str) -> Self {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "bigquery" => Self::At,
+            "databricks" | "duckdb" | "postgres" | "postgresql" | "snowflake" => Self::Colon,
+            _ => Self::None,
+        }
+    }
+
+    fn marker(self, name: &str) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Colon => Some(format!(":{name}")),
+            Self::At => Some(format!("@{name}")),
+        }
+    }
+}
+
+/// Options controlling recipe placeholder rendering.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlaceholderRenderOptions {
+    pub(super) dialect: SqlStringDialect,
+    pub(super) bind_style: PlaceholderBindStyle,
+    pub(super) prefer_binds: bool,
+    pub(super) strict: bool,
+}
+
+impl PlaceholderRenderOptions {
+    #[must_use]
+    pub(super) fn literal(dialect: SqlStringDialect, strict: bool) -> Self {
+        Self {
+            dialect,
+            bind_style: PlaceholderBindStyle::None,
+            prefer_binds: false,
+            strict,
+        }
+    }
+}
+
+/// Rendered recipe SQL plus any bind parameters generated for preferred binds.
+#[derive(Debug, Clone)]
+pub(super) struct RenderedPlaceholderSql {
+    pub(super) sql: String,
+    pub(super) bind_parameters: HashMap<String, JsonValue>,
+}
+
 pub(super) fn resolve_placeholder_value_type<'a>(
     key: &str,
     parameter_types: Option<&'a HashMap<String, String>>,
@@ -81,22 +162,53 @@ pub(super) fn parse_placeholder_at(text: &str, index: usize) -> Option<(usize, u
     Some((index, name_end + 2, token.to_string()))
 }
 
-fn is_wrapped_by_quote(text: &str, start: usize, end: usize, quote: u8) -> bool {
-    start > 0
-        && end < text.len()
-        && text.as_bytes()[start - 1] == quote
-        && text.as_bytes()[end] == quote
+fn wrapping_quote(text: &str, start: usize, end: usize) -> Option<u8> {
+    if start == 0 || end >= text.len() {
+        return None;
+    }
+    let quote = text.as_bytes()[start - 1];
+    if !matches!(quote, b'\'' | b'"') {
+        return None;
+    }
+    (text.as_bytes()[end] == quote).then_some(quote)
 }
 
-fn escape_sql_single_quote(value: &str) -> String {
-    value.replace('\'', "''")
+fn is_escape_string_prefix(sql: &str, quote_index: usize) -> bool {
+    if quote_index == 0 {
+        return false;
+    }
+    let prefix_index = quote_index - 1;
+    let bytes = sql.as_bytes();
+    if !matches!(bytes[prefix_index], b'e' | b'E') {
+        return false;
+    }
+    if prefix_index == 0 {
+        return true;
+    }
+    !is_token_char(bytes[prefix_index - 1])
 }
 
-fn quote_or_escape_string(value: &str, is_stringly_quoted: bool) -> String {
-    if is_stringly_quoted {
-        escape_sql_single_quote(value)
+fn escape_sql_single_quote(value: &str, escape_backslash: bool) -> String {
+    if escape_backslash {
+        value.replace('\\', "\\\\").replace('\'', "''")
     } else {
-        format!("'{}'", escape_sql_single_quote(value))
+        value.replace('\'', "''")
+    }
+}
+
+fn escape_sql_double_quote(value: &str, escape_backslash: bool) -> String {
+    if escape_backslash {
+        value.replace('\\', "\\\\").replace('"', "\"\"")
+    } else {
+        value.replace('"', "\"\"")
+    }
+}
+
+fn quote_or_escape_string(value: &str, quote: Option<u8>, escape_backslash: bool) -> String {
+    match quote {
+        Some(b'\'') => escape_sql_single_quote(value, escape_backslash),
+        Some(b'"') => escape_sql_double_quote(value, escape_backslash),
+        _ => format!("'{}'", escape_sql_single_quote(value, escape_backslash)),
     }
 }
 
@@ -118,10 +230,52 @@ fn sanitize_sql_identifier(value: &str) -> Result<String> {
     Ok(normalized.to_string())
 }
 
+#[must_use]
+pub(super) fn is_raw_placeholder_type(placeholder_type: &str) -> bool {
+    matches!(
+        placeholder_type.trim().to_ascii_lowercase().as_str(),
+        "raw" | "expression" | "sql"
+    )
+}
+
+/// Reject raw SQL placeholder types when strict recipe mode is active.
+///
+/// # Errors
+/// Returns an invalid parameter error when strict mode forbids the placeholder type.
+pub(super) fn ensure_placeholder_type_permitted(
+    placeholder_type: &str,
+    strict: bool,
+    context: &str,
+) -> Result<()> {
+    if strict && is_raw_placeholder_type(placeholder_type) {
+        return Err(DbtNovaError::InvalidParams(format!(
+            "Strict recipe mode forbids raw SQL placeholder type '{}' for {context}; use a typed scalar or identifier placeholder",
+            placeholder_type.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn escape_backslash_for_context(
+    sql: &str,
+    dialect: SqlStringDialect,
+    quote: Option<u8>,
+    start: usize,
+) -> bool {
+    match dialect {
+        SqlStringDialect::BackslashEscape => true,
+        SqlStringDialect::Postgres => {
+            quote == Some(b'\'') && start > 0 && is_escape_string_prefix(sql, start - 1)
+        }
+        SqlStringDialect::Standard => false,
+    }
+}
+
 pub(super) fn coerce_placeholder_value(
     value: &JsonValue,
     placeholder_type: &str,
-    is_quoted: bool,
+    quote: Option<u8>,
+    escape_backslash: bool,
 ) -> Result<String> {
     match placeholder_type {
         "identifier" | "ident" | "id" => match value {
@@ -183,7 +337,7 @@ pub(super) fn coerce_placeholder_value(
             _ => Ok(value.to_string()),
         },
         _ => match value {
-            JsonValue::String(text) => Ok(quote_or_escape_string(text, is_quoted)),
+            JsonValue::String(text) => Ok(quote_or_escape_string(text, quote, escape_backslash)),
             JsonValue::Bool(flag) => Ok(if *flag {
                 "true".to_string()
             } else {
@@ -191,21 +345,48 @@ pub(super) fn coerce_placeholder_value(
             }),
             JsonValue::Number(number) => Ok(number.to_string()),
             JsonValue::Null => Ok("NULL".to_string()),
-            _ => Ok(quote_or_escape_string(&value.to_string(), is_quoted)),
+            _ => Ok(quote_or_escape_string(
+                &value.to_string(),
+                quote,
+                escape_backslash,
+            )),
         },
     }
 }
 
-pub(super) fn apply_runtime_parameter_substitution(
+fn placeholder_can_bind(placeholder_type: &str, value: &JsonValue, quote: Option<u8>) -> bool {
+    if matches!(
+        placeholder_type,
+        "identifier" | "ident" | "id" | "raw" | "expression" | "sql"
+    ) {
+        return false;
+    }
+    match value {
+        JsonValue::String(_) => matches!(quote, None | Some(b'\'')),
+        JsonValue::Number(_) | JsonValue::Bool(_) => quote.is_none(),
+        JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => false,
+    }
+}
+
+/// Render runtime placeholders into SQL using dialect-aware escaping and optional binds.
+///
+/// # Errors
+/// Returns an error for missing parameters, invalid coercion, or strict raw-type rejection.
+pub(super) fn render_placeholder_sql(
     sql: &str,
     parameters: &HashMap<String, JsonValue>,
     parameter_types: Option<&HashMap<String, String>>,
-) -> Result<String> {
+    options: PlaceholderRenderOptions,
+) -> Result<RenderedPlaceholderSql> {
     if parameters.is_empty() {
-        return Ok(sql.to_string());
+        return Ok(RenderedPlaceholderSql {
+            sql: sql.to_string(),
+            bind_parameters: HashMap::new(),
+        });
     }
 
     let mut output = String::with_capacity(sql.len());
+    let mut bind_parameters = HashMap::new();
     let bytes = sql.as_bytes();
     let mut i = 0usize;
 
@@ -219,10 +400,53 @@ pub(super) fn apply_runtime_parameter_substitution(
             let placeholder_type = resolve_placeholder_value_type(&name, parameter_types)
                 .unwrap_or("auto")
                 .to_ascii_lowercase();
-            let quoted = is_wrapped_by_quote(sql, start, end, b'\'')
-                || is_wrapped_by_quote(sql, start, end, b'"');
-            let replacement =
-                coerce_placeholder_value(placeholder_value, &placeholder_type, quoted)?;
+            ensure_placeholder_type_permitted(
+                &placeholder_type,
+                options.strict,
+                &format!("placeholder '__{name}__'"),
+            )?;
+            let quote = wrapping_quote(sql, start, end);
+            let inside_postgres_escape_string = options.dialect == SqlStringDialect::Postgres
+                && quote == Some(b'\'')
+                && start > 0
+                && is_escape_string_prefix(sql, start - 1);
+
+            if options.prefer_binds
+                && !inside_postgres_escape_string
+                && placeholder_can_bind(&placeholder_type, placeholder_value, quote)
+                && let Some(marker) = options.bind_style.marker(&name)
+            {
+                match quote {
+                    None => {
+                        output.push_str(&marker);
+                        bind_parameters.insert(name.clone(), placeholder_value.clone());
+                        i = end;
+                        continue;
+                    }
+                    Some(b'\'') if matches!(placeholder_value, JsonValue::String(_)) => {
+                        if output.ends_with('\'') {
+                            output.pop();
+                        }
+                        output.push_str(&marker);
+                        bind_parameters.insert(name.clone(), placeholder_value.clone());
+                        i = if end < bytes.len() && bytes[end] == b'\'' {
+                            end + 1
+                        } else {
+                            end
+                        };
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            let escape_backslash = escape_backslash_for_context(sql, options.dialect, quote, start);
+            let replacement = coerce_placeholder_value(
+                placeholder_value,
+                &placeholder_type,
+                quote,
+                escape_backslash,
+            )?;
             output.push_str(&replacement);
             i = end;
             continue;
@@ -238,7 +462,25 @@ pub(super) fn apply_runtime_parameter_substitution(
         i += next_width;
     }
 
-    Ok(output)
+    Ok(RenderedPlaceholderSql {
+        sql: output,
+        bind_parameters,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn apply_runtime_parameter_substitution(
+    sql: &str,
+    parameters: &HashMap<String, JsonValue>,
+    parameter_types: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    render_placeholder_sql(
+        sql,
+        parameters,
+        parameter_types,
+        PlaceholderRenderOptions::literal(SqlStringDialect::Standard, false),
+    )
+    .map(|rendered| rendered.sql)
 }
 
 pub(super) fn contains_query_placeholders(sql: &str) -> bool {
