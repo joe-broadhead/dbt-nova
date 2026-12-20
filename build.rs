@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use schemars_0_8::schema::RootSchema;
 use typify::{TypeSpace, TypeSpaceSettings};
@@ -7,6 +8,8 @@ use typify::{TypeSpace, TypeSpaceSettings};
 fn main() {
     // Re-run the build script when schemas change.
     println!("cargo:rerun-if-changed=schemas/");
+
+    link_macos_clang_rt();
 
     let strict = strict_schema();
 
@@ -86,4 +89,104 @@ fn strict_schema() -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Links Apple's `clang_rt.osx` static archive on macOS targets.
+///
+/// Prebuilt CoreML objects inside `ort-sys` reference `___isPlatformVersionAtLeast`
+/// via Objective-C `@available(...)` checks. Under `[profile.release]` LTO on recent
+/// Rust toolchains (rust-lang/rust#164915), `std`'s copy of that symbol is dropped
+/// before native `.rlib` objects are linked. Linking `clang_rt.osx` provides the
+/// runtime archive only for still-undefined symbols.
+fn link_macos_clang_rt() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+
+    if let Some(darwin_dir) = find_macos_clang_rt_dir() {
+        println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+        println!("cargo:rustc-link-lib=clang_rt.osx");
+    } else {
+        println!(
+            "cargo:warning=Could not locate libclang_rt.osx.a; macOS LTO builds with native @available checks may fail to link ___isPlatformVersionAtLeast"
+        );
+    }
+}
+
+fn find_macos_clang_rt_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cc) = std::env::var("CC") {
+        let trimmed = cc.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+        }
+    }
+    for fallback in ["clang", "cc"] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+
+    for compiler in candidates {
+        if let Some(dir) = probe_clang_resource_dir(&compiler) {
+            return Some(dir);
+        }
+        if let Some(dir) = probe_clang_search_dirs(&compiler) {
+            return Some(dir);
+        }
+    }
+
+    None
+}
+
+fn probe_clang_resource_dir(compiler: &str) -> Option<PathBuf> {
+    let output = Command::new(compiler)
+        .arg("--print-resource-dir")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let resource_dir = String::from_utf8(output.stdout).ok()?;
+    let trimmed = resource_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    darwin_rt_dir(Path::new(trimmed))
+}
+
+fn probe_clang_search_dirs(compiler: &str) -> Option<PathBuf> {
+    let output = Command::new(compiler)
+        .arg("--print-search-dirs")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("libraries: =") {
+            for entry in rest.split(':') {
+                let trimmed = entry.trim();
+                if !trimmed.is_empty()
+                    && let Some(dir) = darwin_rt_dir(Path::new(trimmed))
+                {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn darwin_rt_dir(base: &Path) -> Option<PathBuf> {
+    let darwin_dir = base.join("lib").join("darwin");
+    if darwin_dir.join("libclang_rt.osx.a").is_file() {
+        Some(darwin_dir)
+    } else {
+        None
+    }
 }
