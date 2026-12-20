@@ -6,7 +6,7 @@ allowed-tools: "Bash Read Write mcp__nova__show_metadata mcp__nova__health mcp__
 metadata:
   owner: "dbt-nova"
   persona: "eval-author"
-  version: "0.0.6"
+  version: "0.0.7"
 ---
 
 # Eval Author Skill (dbt-nova)
