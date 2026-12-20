@@ -1212,6 +1212,17 @@ impl SqlProvider for PostgresProvider {
         "postgres"
     }
 
+    fn read_only_capability(
+        &self,
+        _config: &crate::config::DbtNovaConfig,
+    ) -> crate::warehouse::ReadOnlyCapability {
+        crate::warehouse::ReadOnlyCapability {
+            posture: crate::warehouse::ReadOnlyPosture::Enforced,
+            basis: vec!["transaction_read_only", "statement_timeout"],
+            external_access: crate::warehouse::ExternalAccess::OperatorManaged,
+        }
+    }
+
     fn execute<'a>(
         &'a self,
         params: &'a ExecuteSqlParams,
