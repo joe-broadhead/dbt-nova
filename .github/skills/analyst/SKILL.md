@@ -6,7 +6,7 @@ allowed-tools: "Bash Read Write mcp__nova__show_metadata mcp__nova__health mcp__
 metadata:
   owner: "dbt-nova"
   persona: "analyst"
-  version: "0.0.6"
+  version: "0.0.7"
 ---
 
 # Analyst Skill (dbt-nova)

@@ -1676,7 +1676,7 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "dbt-nova"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",

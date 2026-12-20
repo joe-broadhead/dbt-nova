@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-20
+
 - Added strict recipe parameter mode (`DBT_NOVA_RECIPE_STRICT_PARAMS`, enabled
   by hosted presets) that forbids raw placeholder types and runtime type
   overrides, prefers SQL bind parameters where supported, and escapes placeholders

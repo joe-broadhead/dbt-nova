@@ -97,7 +97,7 @@ jobs:
             tests/fixtures/nova_manifest.json
 
   macos-smoke:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       DBT_NOVA_STRICT_SCHEMA: "1"

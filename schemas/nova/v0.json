@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/joe-broadhead/dbt-nova/schemas/nova/v0.json",
   "title": "Nova Meta Schema v0",
-  "x-nova-release": "0.0.6",
+  "x-nova-release": "0.0.7",
   "type": "object",
   "properties": {
     "nova": {
