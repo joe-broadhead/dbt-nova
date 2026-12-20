@@ -122,6 +122,27 @@ jobs:
       - name: Smoke CLI binary on macOS
         run: cargo run --locked --no-default-features -- --version
 
+  macos-release-link:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DBT_NOVA_STRICT_SCHEMA: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+
+      - name: Build release binary with all features (LTO link guard)
+        run: cargo build --locked --release --all-features --bin dbt-nova
+
+      - name: Smoke native macOS release binary
+        run: ./target/release/dbt-nova --version
+
   msrv:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
