@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, JsonObject, ServerCapabilities, ServerInfo},
+    model::{Implementation, JsonObject, ServerCapabilities, ServerConfig},
     serde_json, tool, tool_handler, tool_router,
 };
 use tracing::instrument;
@@ -72,8 +72,8 @@ pub struct DbtNovaServer {
 #[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DbtNovaServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("dbt-nova", env!("CARGO_PKG_VERSION")))
             .with_instructions("DBT Manifest Search and Analysis MCP Server. Use 'search' for full-text discovery, 'search_indicator' for canonical measures and metrics, 'get_entity' to inspect one entity at the needed detail level, and 'execute_sql' to run warehouse queries with the configured SQL provider.")
     }
